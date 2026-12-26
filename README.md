@@ -108,7 +108,7 @@ the flow accounts for:
 ## Build
 
 Requires `arduino-cli` with the `esp32:esp32` core (3.x) and the `TFT_eSPI`,
-`ESP32-audioI2S` (schreibfaul1, 3.4.x) and `WiFiManager` libraries.
+`ESP32-audioI2S` (schreibfaul1, 3.4.5 or newer) and `WiFiManager` libraries.
 
 Copy `User_Setup.h` from this repo to
 `~/Documents/Arduino/libraries/TFT_eSPI/User_Setup.h` (T-Display-S3 8-bit
@@ -123,10 +123,17 @@ the sketch header warns about. `CDCOnBoot=default` (Disabled) must be pinned
 on the FQBN for both compile and upload, or inbound connections — web remote,
 mDNS, `/api/ota` — stop answering:
 
+The three `--wrap` flags switch on `tcp_window.c` (see
+[Streaming](#streaming)). Without them the build works but long-haul stations
+get the stock, four times smaller, TCP window. In the Arduino IDE, put
+`compiler.c.elf.extra_flags=` with the same flags in a `platform.local.txt`
+next to the core's `platform.txt`.
+
 ```bash
 arduino-cli compile \
   --fqbn "esp32:esp32:lilygo_t_display_s3:CDCOnBoot=default" \
   --build-property "build.defines=-DBOARD_HAS_PSRAM" \
+  --build-property "compiler.c.elf.extra_flags=-Wl,--wrap=tcp_connect -Wl,--wrap=tcp_recved -Wl,--wrap=sys_mbox_new" \
   globo_lcd/
 
 arduino-cli upload \
@@ -160,6 +167,31 @@ the change is risky.
 How to find and test new ones: see `../globo-eink/RADIO_STATIONS.md` and
 `../globo-eink/extract_stream.py` (M3U8 → direct stream URL). The S3 has
 PSRAM, so HTTPS and AAC streams are fine here (unlike the e-ink build).
+
+## Streaming
+
+What keeps a station on the other side of the world playing:
+
+- **A bigger TCP window** (`tcp_window.c`). TCP can't go faster than window ÷
+  round-trip time, and the core's precompiled lwIP has a 5760-byte window: at
+  300 ms (Sydney, Tokyo) that is about 126 kbit/s in practice, less than a 128k
+  stream needs. With 22976 bytes it's about 570.
+- **A cushion before the radio enters** (`radio_cushion.h`). While the
+  soundscape has the stage to itself, the stream is held back instead of
+  decoded to silence, so the radio starts with about 3 s in reserve.
+- **The place covers for the radio.** When the buffer does run dry, the radio
+  fades out, the soundscape plays on, and the radio fades back in once there's
+  a new cushion, a bigger one each time it happens within a minute.
+- **Reconnects** for what doesn't recover by itself: same station, same bed,
+  same colours. After three in a row it moves on to the next station.
+- **Two tasks on core 1**: a pump (socket → 655 KB buffer) and the library's
+  decoder, which gets priority. WiFi, the web server and the display are on
+  core 0.
+
+`/api/status` shows how it's doing under `net`: `wnd` (TCP window; 5760 means
+the linker flags are missing), `bufMs` (playable audio in the buffer), `holding`
+(the bed is covering right now), `rebuf` and `recover` (dry spells and
+reconnects since boot) and `stack` (least free stack the decoder task has had).
 
 ## Audio quality
 
