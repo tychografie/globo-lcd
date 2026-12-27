@@ -19,8 +19,8 @@
  *
  * Build (arduino-cli): esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,
  *   PartitionScheme=app3M_fat9M_16MB + build.defines=-DBOARD_HAS_PSRAM
- *   + the three -Wl,--wrap flags from tools/ota.sh (tcp_window.c: 4x faster
- *   long-haul streaming; without them it builds and runs, just slower)
+ *   + the linker flags in link_flags.txt (faster long-haul streaming, see README;
+ *   without them it builds and runs, just slower)
  *   ⚠ CDCOnBoot MUST stay OFF (default). With the console on USB-Serial-JTAG
  *   ("cdc"), a plugged-but-idle USB port degrades WiFi RX so badly that all
  *   inbound connections (web remote, mDNS) go deaf while outbound streaming
@@ -30,11 +30,11 @@
  * Web remote: http://globo.local — volume, stations, EQ, alarm, sleep timer.
  *
  * Controls — EC11 only (the onboard buttons are behind the enclosure):
- *   rotate                    volume
- *   short press               shuffle to a random station
- *   long press (0.8s)         settings menu (ported from globo-eink):
- *                             ALARM / STATIONS / NETWORK / BATTERY / WIFI RESET
- *                             rotate = browse, press = select, long = back
+ *   turn                      volume
+ *   press                     somewhere else: a random station
+ *   hold (0.8s)               menu, and back out of it: Alarm / Browse / Remote
+ *                             control / Battery / Turn off / Forget WiFi / Back
+ *                             turn = move, press = select
  *   hold encoder at boot      wipe saved WiFi credentials
  */
 
@@ -63,42 +63,8 @@ using fs::FS;          // TFT_eSPI defines FS_NO_GLOBALS on S3, undo it
 #include <esp_wifi.h>
 #include "driver/rtc_io.h"
 
-#include "RobotoBlack56.h"
-#include "RobotoBlack32.h"
-#include "RobotoMedium56.h"
-#include "RobotoMedium32.h"
-#include "RobotoLight56.h"
-#include "RobotoLight32.h"
-#include "BigShoulders56.h"
-#include "BigShoulders32.h"
-#include "BigShouldersLight56.h"
-#include "BigShouldersLight32.h"
-#include "Savate56.h"
-#include "Savate32.h"
-#include "SavateLight56.h"
-#include "SavateLight32.h"
-#include "RobotoCondensedUI.h"   // Poster theme's UI voice (menu/labels)
-
-// Name and city each roll an independent random face per station.
-const GFXfont* fonts56[] = {
-  &RobotoCondensed_Black56pt7b,
-  &RobotoCondensed_Medium56pt7b,
-  &RobotoCondensed_Light56pt7b,
-  &BigShouldersInline_Black56pt7b,
-  &BigShouldersInline_Light56pt7b,
-  &Savate_Black56pt7b,
-  &Savate_Light56pt7b,
-};
-const GFXfont* fonts32[] = {
-  &RobotoCondensed_Black32pt7b,
-  &RobotoCondensed_Medium32pt7b,
-  &RobotoCondensed_Light32pt7b,
-  &BigShouldersInline_Black32pt7b,
-  &BigShouldersInline_Light32pt7b,
-  &Savate_Black32pt7b,
-  &Savate_Light32pt7b,
-};
-#define NUM_FONTS 7
+#include "type.h"              // letters as outlines: sharp at any size and stretch
+#include "typefaces.h"         // Roboto Condensed, Big Shoulders Inline, Savate
 
 // ── Pins ─────────────────────────────────────────────────
 // Audio sits on the 10/11/12 side of the header; the encoder gets the top of
@@ -119,37 +85,34 @@ const GFXfont* fonts32[] = {
 
 #define SCREEN_TIMEOUT_MS 30000
 #define BACKLIGHT_BRIGHT  255
+#define BACKLIGHT_NIGHT   50    // an armed Globo, left alone next to the bed
 #define BACKLIGHT_OFF     0
 
 // ── Display ──────────────────────────────────────────────
 TFT_eSPI tft = TFT_eSPI();
 TFT_eSprite spr = TFT_eSprite(&tft);          // full-screen canvas
-TFT_eSprite nameMask = TFT_eSprite(&tft);     // cached station-name mask
-TFT_eSprite cityMask = TFT_eSprite(&tft);     // cached city mask
-TFT_eSprite ovMask   = TFT_eSprite(&tft);     // cached overlay mask (vol/alarm)
-int nameInkX, nameInkY, nameInkW, nameInkH;
-int cityInkX, cityInkY, cityInkW, cityInkH;
-int ovInkX, ovInkY, ovInkW, ovInkH;
-int cachedStation = -1;
-char ovCachedStr[16] = "";
 
-// Captured stretch coverage for the radio typography (see blitCached).
+// Running text comes in four sizes, the poster type in any (see Typography).
+struct TextStyle { const Typeface* face; float px; };         // px per em
+const TextStyle UI_BIG   = {&RobotoBlack,  35.25f};
+const TextStyle UI_ROW   = {&RobotoBlack,  23.5f};
+const TextStyle UI_LABEL = {&RobotoBlack,  16.5f};
+const TextStyle UI_BODY  = {&RobotoMedium, 18.0f};
+
 // Declared up here so the .ino auto-prototypes compile.
-struct BlitCache {
-  int      station = -1;   // key: masks + layout are all per-station
-  int      x = 0, y = 0, w = 0, h = 0;
-  uint8_t* cov = nullptr;
+struct DisplayType {
+  char            text[24] = "";
+  const Typeface* face = nullptr;
+  int             w = 0, h = 0;
+  uint8_t*        cov = nullptr;
 };
-static BlitCache nameBC, cityBC;
+struct TextMap;
+typedef void (*BrowseEntry)(int i, const char*& name, const char*& place);
 
 #define SW 320
 #define SH 170
 #define HALF_W (SW / 2)
 #define HALF_H (SH / 2)
-
-// Explicit prototype: the .ino auto-prototype chokes on default arguments.
-void drawTextAlpha(const char* s, const GFXfont* font, int y, uint8_t alpha,
-                   uint16_t color = TFT_WHITE, int cx = SW / 2);
 
 // QR plumbing (shared by the setup portal and the network/remote card).
 static int g_qrX0 = 0, g_qrY0 = 0, g_qrScale = 4;
@@ -210,7 +173,13 @@ static WifiWatch wwState = WW_ONLINE;
 static uint32_t  wwNextMs = 0;          // WW_WAIT: when the next scan fires
 static uint32_t  wwJoinT0 = 0;          // WW_JOINING: when the attempt started
 static String    wwSsid;                // network the current attempt targets
-static char      wwLastResult[48] = ""; // last outcome, for the NETWORK card
+// How the last join ended. The setup page and the hub both tell it like it is.
+enum JoinResult { JOIN_NONE, JOIN_BUSY, JOIN_OK, JOIN_PASSWORD, JOIN_MISSING, JOIN_FAILED };
+static volatile JoinResult wwJoin = JOIN_NONE;
+static char      wwJoinName[33] = "";   // ...and which network that was about (scanMux)
+static bool      wwJoinPicked = false;  // somebody chose it just now, by hand
+static volatile uint8_t wwReason = 0;   // the driver's own word for the last refusal
+static uint32_t  hubLeaveAtMs = 0;      // online, but a phone still wants to read that
 static int       g_savedNetCount = 0;   // cached — NVS is too slow per frame
 #define WW_SCAN_EVERY_MS   12000
 #define WW_JOIN_TIMEOUT_MS 12000
@@ -226,14 +195,15 @@ static bool g_webUp = false, g_ntpUp = false;
 // gone) WHILE the watcher keeps scanning for remembered networks. The LCD
 // shows a two-tab hub (SEARCH | SETUP); menu and radio are online-only.
 static DNSServer g_dns;
-static bool g_hubUp = false;
+static volatile bool g_hubUp = false;
 static int  hubTab  = 1;               // 0 = SEARCH, 1 = SETUP (set on hub start)
 
 // Last scan results, cached for the setup page — written by the watcher on
 // scan completion (loop task), read by /api/scan (web task). Mux-guarded.
-struct ScanHit { char ssid[33]; int8_t rssi; bool known; };
+struct ScanHit { char ssid[33]; int8_t rssi; bool known, open; };
 static ScanHit g_scanHits[15];
 static volatile int g_scanHitCount = 0;
+static volatile bool g_scanAsked = false;  // the setup page wants a fresh look
 static portMUX_TYPE scanMux = portMUX_INITIALIZER_UNLOCKED;
 
 // Saved-network names for the hub's SEARCH ticker (UI task reads these; NVS
@@ -418,7 +388,6 @@ enum UiMode {
   MODE_RADIO,        // gradient + station typography
   MODE_MENU,         // settings: spin through big stretched menu words
   MODE_BROWSE,       // split screen: radio column × soundscape column
-  MODE_ALARM_SET,    // rotate = time, press = arm/disarm
   MODE_INFO_NET,     // SSID / IP / signal card
   MODE_INFO_BAT,     // voltage / charge card
   MODE_WIFI_RESET,   // No/Yes confirmation, then wipe + restart
@@ -434,13 +403,15 @@ UiMode g_lastRenderMode = MODE_RADIO;
 // iPod-style menu. Index meaning is fixed (see menuSelect); the toggle item's
 // label is rendered dynamically from alarmArmed.
 enum { MI_TOGGLE_ALARM, MI_BROWSE, MI_NETWORK, MI_BATTERY, MI_TURN_OFF, MI_WIFI_RESET, MI_BACK };
-const char* MENU_ITEMS[] = {"Alarm", "Browse", "Network", "Battery", "Turn off", "WiFi reset", "Back"};
+const char* MENU_ITEMS[] = {"Alarm", "Browse", "Network", "Battery", "Turn off", "Forget WiFi", "Back"};
 #define MENU_COUNT 7
 int  menuIdx = 0;
 bool powerOffYes = false;      // selection on the turn-off confirm screen
 bool armedEditVol   = false;   // on the armed clock, tap toggles time ⇄ wake volume
 bool wifiResetYes = false;          // selection on the confirm screen
-uint32_t uiLastInputMs = 0;         // mode-timeout bookkeeping
+uint32_t uiLastInputMs = 0;         // last touch: motion, hints
+bool g_showTips = false;            // the one-time "turn, press, hold" card
+uint32_t g_tipsAtMs = 0;
 
 int  volumeLevel = 12;             // 0..21 (mirrors audio.setVolume)
 int  alarmHour   = 8;
@@ -490,7 +461,11 @@ uint32_t fadeStartMs  = 0;
 bool     alarmSilenced  = false;
 bool     alarmFadeOut   = false;   // ramping volume down before the stop
 uint32_t fadeOutStartMs = 0;
-int      alarmWakeVol   = 12;      // volume to fade up to when the alarm fires
+// The volume the alarm fades up to. A setting of its own: you may fall asleep to
+// a whisper, and a whisper won't wake you.
+int      alarmWakeVol   = 12;
+bool     wakeVolSet     = false;   // until someone picks one, it follows the radio
+#define WAKE_VOL_MIN 3             // an alarm you can turn off by accident isn't one
 #define FADE_OUT_MS 3000
 volatile bool g_stopRequest = false;   // audio task: stop the current stream
 bool     alarmPending   = false;   // woke from deep sleep for the alarm — don't re-sleep
@@ -507,7 +482,7 @@ static bool  g_batCharging = false;   // inferred from the trend, see updateBatt
 const char* menuLabel(int idx) {
   static char buf[16];
   if (idx == MI_TOGGLE_ALARM) {
-    if (alarmArmed) snprintf(buf, sizeof(buf), "Alarm %d:%02d", alarmHour, alarmMinute);
+    if (alarmArmed) snprintf(buf, sizeof(buf), "Alarm %02d:%02d", alarmHour, alarmMinute);
     else            snprintf(buf, sizeof(buf), "Alarm off");
     return buf;
   }
@@ -526,7 +501,6 @@ const char* menuLabel(int idx) {
 uint32_t lastAlarmChange   = 0;   // 10s guard against trigger-while-adjusting
 uint32_t volOverlayUntil   = 0;   // transient volume overlay
 uint32_t lastFrame = 0, lastSecond = 0, lastHeartbeat = 0;
-unsigned long animFrame = 0;
 uint32_t g_frameCount = 0, g_renderMsAcc = 0;   // render diagnostics
 
 // Screen timeout / backlight fade (tPod)
@@ -566,6 +540,7 @@ const PosterCombo POSTER_COMBOS[] = {
   {"Cream",    {243, 236, 218}, { 28,  38,  95}, {210,  60,  35}},  // cream / navy / red
   {"Butter",   { 28,  48, 165}, {255, 210,  60}, {242, 240, 232}},  // cobalt / butter / white
 };
+#define POSTER_NIGHT 4             // Noir: what an armed Globo wears
 #define POSTER_COMBO_COUNT (int)(sizeof(POSTER_COMBOS) / sizeof(POSTER_COMBOS[0]))
 int posterIdx = 0;
 
@@ -574,15 +549,19 @@ int posterIdx = 0;
 // theme. FLOW = white/grey on gradient; POSTER = the combo's paired inks.
 uint16_t g_inkPri = TFT_WHITE;   // primary ink (titles, selected, values)
 uint16_t g_inkSec = TFT_WHITE;   // secondary ink (city line)
-uint16_t g_inkDim = 0x9CD3;      // dimmed ink (hints, back arrows)
+uint16_t g_inkText = TFT_WHITE;  // small print: the more legible of the two
+static bool g_glowing = false;   // the identity is fading out or back in
 
-// Each theme also has its own typographic voice for the UI chrome: FLOW uses
-// the humanist sans, POSTER the condensed grotesque (Roboto Condensed Black —
-// same family as the display faces, generated by tools/genfont.py).
-const GFXfont* uiFontBig()   { return theme == THEME_POSTER ? &RCUI_Black18pt7b  : &FreeSansBold18pt7b; }
-const GFXfont* uiFontRow()   { return theme == THEME_POSTER ? &RCUI_Black12pt7b  : &FreeSansBold12pt7b; }
-const GFXfont* uiFontLabel() { return theme == THEME_POSTER ? &RCUI_Black9pt7b   : &FreeSansBold9pt7b; }
-const GFXfont* uiFontBody()  { return theme == THEME_POSTER ? &RCUI_Medium9pt7b  : &FreeSans9pt7b; }
+// WCAG contrast between a field and an ink: 3 will do for a headline, small
+// print wants 4.5.
+static float fieldContrast(const uint8_t* a, const uint8_t* b) {
+  auto light = [](const uint8_t* c) {
+    auto lin = [](float v) { v /= 255; return v <= 0.04f ? v / 12.92f : powf((v + 0.055f) / 1.055f, 2.4f); };
+    return 0.2126f * lin(c[0]) + 0.7152f * lin(c[1]) + 0.0722f * lin(c[2]) + 0.05f;
+  };
+  float x = light(a), y = light(b);
+  return x > y ? x / y : y / x;
+}
 
 // ── Color palettes ───────────────────────────────────────
 const uint8_t palettes[][5][3] = {
@@ -742,11 +721,15 @@ static void ensureRenderLuts() {
 }
 
 // POSTER background: a flat curated color field with the same film grain —
-// riso-print flat, no vignette, no motion. Much cheaper than the blob field.
+// riso-print flat, no vignette, no motion. It only changes with the color, so
+// it's mixed once and copied from then on.
 void renderPosterBg() {
+  static uint16_t* field = nullptr;
+  static int fieldOf = -1;
+  uint16_t* fb = (uint16_t*)spr.getPointer();
+  if (field && fieldOf == posterIdx) { memcpy(fb, field, SW * SH * 2); return; }
   ensureRenderLuts();
   const PosterCombo& c = POSTER_COMBOS[posterIdx];
-  uint16_t* fb = (uint16_t*)spr.getPointer();
   for (int y = 0; y < SH; y++) {
     const uint8_t* gt = grainT + (y & 63) * 64;
     uint16_t* row = fb + y * SW;
@@ -757,6 +740,8 @@ void renderPosterBg() {
                        (clampT[c.bg[2] + n] >> 3));
     }
   }
+  if (!field) field = (uint16_t*)heap_caps_malloc(SW * SH * 2, MALLOC_CAP_SPIRAM);
+  if (field) { memcpy(field, fb, SW * SH * 2); fieldOf = posterIdx; }
 }
 
 void renderGradient() {
@@ -860,226 +845,165 @@ void renderGradient() {
   }
 }
 
-// ── Stretched typography ─────────────────────────────────
-// Render text to a mask sprite once at the font's natural width, find the ink
-// bounds, then blitMask() stretches just that rectangle to any target rect.
-// Short text gets wide, long text gets condensed — a fake variable width axis.
+// ── Typography ───────────────────────────────────────────
+// Everything on screen is drawn from outlines (type.h) into coverage maps:
+// 0..255 per pixel, how much of it the letters cover. Making one takes a few
+// milliseconds and happens once; laying ink through it is what every frame does.
+//
+//   drawText()     running text at its natural width: menus, captions
+//   drawDisplay()  the poster voice: stretched to fill a box exactly
 
-void renderTextMask(const char* text, const GFXfont* font,
-                    TFT_eSprite &mask, int &inkX, int &inkY, int &inkW, int &inkH) {
-  spr.setFreeFont(font);
-  int naturalW = spr.textWidth(text);
-  int naturalH = font->yAdvance;
-  if (naturalW <= 0 || naturalH <= 0) { inkW = 0; return; }
-
-  int sprW = naturalW + 4;
-  int sprH = naturalH * 2;
-
-  mask.deleteSprite();
-  mask.setColorDepth(16);
-  mask.createSprite(sprW, sprH);
-  Serial.printf("[mask] '%s' %dx%d (%uKB) ptr=%p heap=%u psram=%u\n",
-                text, sprW, sprH, (unsigned)(sprW * sprH * 2 / 1024),
-                mask.getPointer(), (unsigned)ESP.getFreeHeap(),
-                (unsigned)ESP.getFreePsram());
-  mask.fillSprite(TFT_BLACK);
-  mask.setFreeFont(font);
-  mask.setTextColor(TFT_WHITE, TFT_BLACK);
-  mask.setTextDatum(ML_DATUM);
-  mask.drawString(text, 0, sprH / 2);
-
-  // Stride-2 ink scan over the raw buffer (the per-call readPixel version
-  // took hundreds of ms on long 56pt names), dilated 1px afterwards to
-  // cover what the stride skipped.
-  uint16_t* mb = (uint16_t*)mask.getPointer();
-  if (!mb) { inkW = 0; return; }
-  uint16_t bgVal = mb[0];
-  int minX = sprW, maxX = 0, minY = sprH, maxY = 0;
-  for (int y = 0; y < sprH; y += 2) {
-    const uint16_t* row = mb + y * sprW;
-    for (int x = 0; x < sprW; x += 2) {
-      if (row[x] != bgVal) {
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
-      }
-    }
-  }
-  if (maxX <= minX || maxY <= minY) {
-    Serial.printf("[mask] '%s' NO INK FOUND\n", text);
-    inkW = 0;
-    return;
-  }
-  minX = max(0, minX - 1); minY = max(0, minY - 1);
-  maxX = min(sprW - 1, maxX + 1); maxY = min(sprH - 1, maxY + 1);
-  inkX = minX; inkY = minY;
-  inkW = maxX - minX + 1;
-  inkH = maxY - minY + 1;
+static inline void inkOver(uint16_t& px, int r, int g, int b, int a) {
+  uint16_t c = swap16(px);
+  int br = (c >> 8) & 0xF8, bg = (c >> 3) & 0xFC, bb = (c << 3) & 0xF8;
+  br += (r - br) * a / 255;
+  bg += (g - bg) * a / 255;
+  bb += (b - bb) * a / 255;
+  px = swap16((uint16_t)(((br & 0xF8) << 8) | ((bg & 0xFC) << 3) | (bb >> 3)));
 }
 
-// Box-filtered stretch with alpha blending. Each destination pixel averages
-// its FULL source footprint (the masks are usually downscaled — the old
-// 2x2-sample threshold skipped source rows, so thin strokes of the Light
-// weights dropped out and edges stair-stepped), then the text color is
-// blended onto the gradient by coverage: proper anti-aliasing.
-// globalAlpha fades the whole blit (0..255) — overlay fade-out, name fade-in.
-// covOut (destW*destH bytes, caller-zeroed) captures per-pixel coverage so the
-// same stretch can be replayed later without re-area-sampling (see BlitCache).
-int blitMask(TFT_eSprite &mask, int inkX, int inkY, int inkW, int inkH,
-             int destX, int destY, int destW, int destH, uint16_t color,
-             uint8_t globalAlpha = 255, uint8_t* covOut = nullptr) {
-  if (inkW <= 0 || inkH <= 0 || destW <= 0 || destH <= 0) return -1;
-  uint16_t* mb = (uint16_t*)mask.getPointer();
+// A fractional y slides the map between pixel rows, so slow motion glides
+// instead of ticking from line to line.
+void layCoverage(const uint8_t* cov, int w, int h, int x, float y, uint16_t color, uint8_t alpha) {
   uint16_t* fb = (uint16_t*)spr.getPointer();
-  if (!mb || !fb) return -2;
-  int painted = 0;
-  int mw = mask.width();
-  uint16_t bgVal = mb[0];
-  uint16_t col = swap16(color);
-  int tr = ((color >> 11) & 0x1F) << 3;
-  int tg = ((color >>  5) & 0x3F) << 2;
-  int tb = ( color        & 0x1F) << 3;
-  int endX = inkX + inkW;
-  int endY = inkY + inkH;
-
-  // 8.8 fixed-point area sampling: every destination pixel averages its TRUE
-  // fractional source window, with partial pixels weighted by overlap. The
-  // previous integer-aligned box alternated 2px/3px footprints at scale
-  // factors between 1x and 2x, which made stroke weight wobble — the
-  // "glitchy" look. A minimum ~1.25px window keeps upscaled text smooth.
-  uint32_t xStep = ((uint32_t)inkW << 8) / destW;
-  uint32_t yStep = ((uint32_t)inkH << 8) / destH;
-  uint32_t xWin = xStep < 320 ? 320 : xStep;
-  uint32_t yWin = yStep < 320 ? 320 : yStep;
-  const int32_t xMax = (int32_t)inkW << 8;
-  const int32_t yMax = (int32_t)inkH << 8;
-
-  for (int dy = 0; dy < destH; dy++) {
-    int py = destY + dy;
+  if (!cov || !fb || !alpha) return;
+  const int r = (color >> 8) & 0xF8, g = (color >> 3) & 0xFC, b = (color << 3) & 0xF8;
+  int top = (int)floorf(y);
+  int part = (int)((y - top) * 256);          // share that moves on to the next row
+  if (part < 8) part = 0; else if (part > 248) { part = 0; top++; }
+  for (int row = 0; row < h + (part ? 1 : 0); row++) {
+    int py = top + row;
     if (py < 0 || py >= SH) continue;
-    int32_t cy = (int32_t)(dy * yStep) + (int32_t)(yStep >> 1);
-    int32_t y0 = cy - (int32_t)(yWin >> 1);
-    if (y0 < 0) y0 = 0;
-    int32_t y1 = y0 + (int32_t)yWin;
-    if (y1 > yMax) { y1 = yMax; y0 = max((int32_t)0, y1 - (int32_t)yWin); }
-    int syA = y0 >> 8, syB = (y1 - 1) >> 8;
-    uint16_t* out = fb + py * SW;
-
-    for (int dx = 0; dx < destW; dx++) {
-      int px = destX + dx;
-      if (px < 0 || px >= SW) continue;
-      int32_t cx = (int32_t)(dx * xStep) + (int32_t)(xStep >> 1);
-      int32_t x0 = cx - (int32_t)(xWin >> 1);
-      if (x0 < 0) x0 = 0;
-      int32_t x1 = x0 + (int32_t)xWin;
-      if (x1 > xMax) { x1 = xMax; x0 = max((int32_t)0, x1 - (int32_t)xWin); }
-      int sxA = x0 >> 8, sxB = (x1 - 1) >> 8;
-
-      uint32_t inkAcc = 0, totAcc = 0;
-      for (int sy = syA; sy <= syB; sy++) {
-        int32_t q0 = sy << 8;
-        uint32_t wy = (uint32_t)(min(y1, q0 + 256) - max(y0, q0));
-        const uint16_t* row = mb + (inkY + sy) * mw + inkX;
-        for (int sx = sxA; sx <= sxB; sx++) {
-          int32_t p0 = sx << 8;
-          uint32_t w = wy * (uint32_t)(min(x1, p0 + 256) - max(x0, p0));
-          totAcc += w;
-          if (row[sx] != bgVal) inkAcc += w;
-        }
-      }
-      if (inkAcc == 0 || totAcc == 0) continue;
-      painted++;
-
-      int a = inkAcc >= totAcc ? 255 : (int)((uint64_t)inkAcc * 255 / totAcc);
-      if (covOut) covOut[dy * destW + dx] = (uint8_t)a;
-      if (globalAlpha < 255) a = a * globalAlpha / 255;
-
-      if (a >= 255) {
-        out[px] = col;            // fully covered — solid text color
-      } else if (a > 0) {
-        uint16_t bgc = swap16(out[px]);
-        int br = ((bgc >> 11) & 0x1F) << 3;
-        int bg = ((bgc >>  5) & 0x3F) << 2;
-        int bb = ( bgc        & 0x1F) << 3;
-        out[px] = swap16(spr.color565(
-          (tr * a + br * (255 - a)) / 255,
-          (tg * a + bg * (255 - a)) / 255,
-          (tb * a + bb * (255 - a)) / 255));
-      }
-    }
-  }
-  return painted;
-}
-
-// ── Cached stretch replay ────────────────────────────────
-// The radio screen re-area-samples the same two stretched masks every single
-// frame even though the stretch is fixed per station — that was ~35ms/frame.
-// Instead, the first frame after a station change captures per-pixel coverage
-// (via blitMask covOut) into a PSRAM buffer; every later frame just alpha-
-// blends that coverage over the fresh gradient. Same pixels, ~4x cheaper.
-// (struct BlitCache lives with the display globals for .ino prototype order.)
-int blitCached(BlitCache& bc, TFT_eSprite& mask, int inkX, int inkY, int inkW, int inkH,
-               int destX, int destY, int destW, int destH, uint16_t color, uint8_t globalAlpha) {
-  bool hit = bc.station == activeKey() && bc.cov &&
-             bc.x == destX && bc.y == destY && bc.w == destW && bc.h == destH;
-  if (!hit) {
-    if (destW <= 0 || destH <= 0) return -1;
-    size_t need = (size_t)destW * destH;
-    bc.cov = (uint8_t*)heap_caps_realloc(bc.cov, need, MALLOC_CAP_SPIRAM);
-    if (!bc.cov) {   // PSRAM exhausted (shouldn't happen) — draw uncached
-      bc.station = -1;
-      return blitMask(mask, inkX, inkY, inkW, inkH, destX, destY, destW, destH, color, globalAlpha);
-    }
-    memset(bc.cov, 0, need);
-    bc.station = activeKey();
-    bc.x = destX; bc.y = destY; bc.w = destW; bc.h = destH;
-    return blitMask(mask, inkX, inkY, inkW, inkH, destX, destY, destW, destH, color,
-                    globalAlpha, bc.cov);
-  }
-
-  // Fast path: replay coverage over the current gradient.
-  uint16_t* fb = (uint16_t*)spr.getPointer();
-  uint16_t col = swap16(color);
-  int tr = ((color >> 11) & 0x1F) << 3;
-  int tg = ((color >>  5) & 0x3F) << 2;
-  int tb = ( color        & 0x1F) << 3;
-  int painted = 0;
-  for (int dy = 0; dy < bc.h; dy++) {
-    int py = bc.y + dy;
-    if (py < 0 || py >= SH) continue;
-    const uint8_t* crow = bc.cov + (size_t)dy * bc.w;
-    uint16_t* out = fb + py * SW;
-    for (int dx = 0; dx < bc.w; dx++) {
-      int a = crow[dx];
+    const uint8_t* here  = row < h ? cov + (size_t)row * w : nullptr;
+    const uint8_t* above = part && row ? cov + (size_t)(row - 1) * w : nullptr;
+    uint16_t* out = fb + py * SW + x;
+    for (int i = x < 0 ? -x : 0; i < w && x + i < SW; i++) {
+      int a = here ? here[i] : 0;
+      if (part) a = (a * (256 - part) + (above ? above[i] : 0) * part) >> 8;
       if (!a) continue;
-      painted++;
-      if (globalAlpha < 255) a = a * globalAlpha / 255;
-      int px = bc.x + dx;
-      if (px < 0 || px >= SW) continue;
-      if (a >= 255) { out[px] = col; continue; }
-      uint16_t bgc = swap16(out[px]);
-      int br = ((bgc >> 11) & 0x1F) << 3;
-      int bg = ((bgc >>  5) & 0x3F) << 2;
-      int bb = ( bgc        & 0x1F) << 3;
-      out[px] = swap16(spr.color565(
-        (tr * a + br * (255 - a)) / 255,
-        (tg * a + bg * (255 - a)) / 255,
-        (tb * a + bb * (255 - a)) / 255));
+      if (alpha < 255) a = a * alpha / 255;
+      inkOver(out[i], r, g, b, a);
     }
   }
-  return painted;
 }
 
-// Randomized layout params per station
-int layoutPad;     // edge padding
-int layoutGap;     // gap between lines
-int layoutNamePct; // name gets this % of total height
+// The most recently used pieces of text, so a menu only rasterizes what's new.
+#define TEXT_CACHE 64
+struct TextMap {
+  char            text[48] = "";
+  const Typeface* face = nullptr;
+  int16_t         size4 = 0;                  // px per em, in quarters
+  int16_t         w = 0, h = 0, base = 0;     // map size; row of the baseline
+  uint8_t*        cov = nullptr;
+  uint32_t        usedAt = 0;
+};
+static TextMap textCache[TEXT_CACHE];
 
-uint32_t g_masksReadyMs = 0;   // station typography fade-in starts here
+static TextMap* textMap(const char* s, const Typeface* face, float px) {
+  static uint32_t clock = 0;
+  int size4 = (int)lroundf(px * 4);
+  TextMap* oldest = &textCache[0];
+  for (TextMap& t : textCache) {
+    if (t.cov && t.face == face && t.size4 == size4 && !strcmp(t.text, s)) {
+      t.usedAt = ++clock;
+      return &t;
+    }
+    if (t.usedAt < oldest->usedAt) oldest = &t;
+  }
+  TextMap& t = *oldest;
+  px = size4 / 4.0f;
+  t.w    = (int)ceilf(typeMeasure(*face, s).advance * px) + 4;
+  t.base = (int)ceilf(px);
+  t.h    = t.base + (int)ceilf(px * 0.3f);
+  heap_caps_free(t.cov);
+  t.cov = (uint8_t*)heap_caps_calloc(t.w, t.h, MALLOC_CAP_SPIRAM);
+  t.usedAt = ++clock;
+  if (!t.cov) return nullptr;
+  strncpy(t.text, s, sizeof(t.text) - 1);
+  t.text[sizeof(t.text) - 1] = '\0';
+  t.face = face;
+  t.size4 = size4;
+  typeDraw(*face, t.text, 2, t.base, px, px, t.cov, t.w, t.h);
+  return &t;
+}
 
-// The active identity: the soundscape when the radio is off, else the station.
-// activeKey() feeds every cache keyed on "what identity is on screen".
+int textWidth(const char* s, const TextStyle& st) {
+  return (int)lroundf(typeMeasure(*st.face, s).advance * st.px);
+}
+
+// Shorten to fit, on a whole character, with an ellipsis. Network names can be
+// anything their owner thought was funny.
+String fitText(const char* s, const TextStyle& st, int maxW) {
+  String out = s;
+  if (out.length() < sizeof(TextMap::text) && textWidth(s, st) <= maxW) return out;
+  int n = min((int)out.length(), (int)sizeof(TextMap::text) - 5);
+  for (; n > 0; n--) {
+    if ((s[n] & 0xC0) == 0x80) continue;      // don't cut a character in half
+    out = String(s).substring(0, n) + "\u2026";
+    if (textWidth(out.c_str(), st) <= maxW) break;
+  }
+  return out;
+}
+
+// y is the middle of the capitals. align: -1 starts at x, 0 centres, 1 ends there.
+void drawText(const char* s, const TextStyle& st, float x, float y,
+              uint8_t alpha, uint16_t color, int align) {
+  if (!s[0] || alpha < 3) return;
+  TextMap* t = textMap(s, st.face, st.px);
+  if (!t) return;
+  float left = align < 0 ? x : align > 0 ? x - (t->w - 4) : x - (t->w - 4) / 2.0f;
+  float cap = (float)st.face->cap / st.face->upem * st.px;
+  layCoverage(t->cov, t->w, t->h, (int)lroundf(left) - 2, y + cap / 2 - t->base, color, alpha);
+}
+
+// "joining Home" and three dots that breathe in turn. The words stay put: with
+// "." then ".." then "..." the whole centred line used to shuffle sideways.
+void drawBusy(const char* s, const TextStyle& st, float cx, float y, uint8_t alpha, uint16_t color) {
+  int dot = textWidth(".", st);
+  float x = cx - (textWidth(s, st) + 3 * dot) / 2.0f;
+  drawText(s, st, x, y, alpha, color, -1);
+  x += textWidth(s, st);
+  for (int i = 0; i < 3; i++) {
+    float wave = 0.5f + 0.5f * sinf(millis() * 0.0048f - i * 1.1f);
+    drawText(".", st, x + i * dot, y, (uint8_t)(alpha * (0.25f + 0.75f * wave)), color, -1);
+  }
+}
+
+// Type stretched to fill w x h, ink edge to ink edge: short words come out wide,
+// long ones condensed. Each slot keeps its last map, so give every line on a
+// screen its own.
+void drawDisplay(DisplayType& d, const char* s, const Typeface* face, int x, float y,
+                 int w, int h, uint16_t color, uint8_t alpha) {
+  if (w <= 0 || h <= 0 || !s[0]) return;
+  const int air = 8;                          // a 6 is a hair wider than its zero
+  if (!d.cov || d.face != face || d.w != w || d.h != h || strcmp(d.text, s)) {
+    heap_caps_free(d.cov);
+    d.cov = (uint8_t*)heap_caps_calloc(w + 2 * air, h + 2 * air, MALLOC_CAP_SPIRAM);
+    if (!d.cov) return;
+    strncpy(d.text, s, sizeof(d.text) - 1);
+    d.text[sizeof(d.text) - 1] = '\0';
+    d.face = face; d.w = w; d.h = h;
+    // Numbers get the box of the same number in zeros. Fitted to their own ink
+    // a 71 is narrower than a 66, and the figures would swell and shrink under
+    // the knob with every step.
+    char box[sizeof(d.text)];
+    bool number = true;
+    for (int i = 0; i < (int)sizeof(box); i++) {
+      box[i] = isdigit((unsigned char)d.text[i]) ? '0' : d.text[i];
+      if (!d.text[i]) break;
+      number &= box[i] == '0' || box[i] == ':' || box[i] == '%';
+    }
+    TypeExtent e = typeMeasure(*face, number ? box : d.text);
+    if (e.x1 <= e.x0 || e.y1 <= e.y0) return;
+    float sx = w / (e.x1 - e.x0), sy = h / (e.y1 - e.y0);
+    typeDraw(*face, d.text, air - e.x0 * sx, air + e.y1 * sy, sx, sy, d.cov, w + 2 * air, h + 2 * air);
+  }
+  layCoverage(d.cov, w + 2 * air, h + 2 * air, x - air, y - air, color, alpha);
+}
+
+// ── The identity ─────────────────────────────────────────
+// What's playing is what's on screen: the soundscape when the radio is off,
+// else the station. Every new one rolls its own faces and proportions.
 const char* activeName() {
   if (!radioOff) return STATIONS[currentStation].name;
   return mixAutoSel > 0 ? MIXES[mixAutoSel - 1].name : "QUIET";
@@ -1090,79 +1014,116 @@ const char* activeCity() {
 }
 int activeKey() { return radioOff ? 2000 + mixAutoSel : currentStation; }
 
-void cacheTextMasks() {
-  if (cachedStation == activeKey()) return;
-  cachedStation = activeKey();
-  g_masksReadyMs = millis();
+static const Typeface* const DISPLAY_FACES[] = {
+  &RobotoBlack, &RobotoMedium, &RobotoLight, &ShouldersBlack, &ShouldersLight,
+  &SavateBlack, &SavateLight,
+};
 
-  // Layout first, fonts second: the old pad range (50-70) could squeeze the
-  // name into a ~15px band where it read as a smear — "the name never shows".
-  // POSTER runs the type nearly edge-to-edge (specimen-poster crammed);
-  // FLOW keeps the airier padding that suits the gradient.
-  if (theme == THEME_POSTER) {
-    layoutPad = random(8, 18);
-    layoutGap = random(2, 8);
-    layoutNamePct = random(52, 70);
-  } else {
-    layoutPad = random(24, 44);
-    layoutGap = random(4, 10);
-    layoutNamePct = random(48, 68);
+// The inline faces have a groove engraved in every stroke. It needs room: in a
+// small or crowded line it fills up into grey.
+static const Typeface* rollFace(const char* text, int w, int h) {
+  int letters = max(1, (int)strlen(text));
+  bool roomy = h >= 56 && w / letters >= 30;
+  for (;;) {
+    const Typeface* f = DISPLAY_FACES[random(7)];
+    bool inlined = f == &ShouldersBlack || f == &ShouldersLight;
+    bool light   = f == &RobotoLight || f == &SavateLight;
+    if (inlined && !roomy) continue;
+    if (light && h < 38) continue;
+    return f;
   }
-
-  int totalH = SH - layoutPad * 2;
-  int nameH = totalH * layoutNamePct / 100;
-  int cityH = totalH - nameH - layoutGap;
-
-  // Light weights vanish below ~45px of height; bias to the heavy faces then.
-  static const int HEAVY[] = {0, 1, 3, 5};   // Black/Medium cuts
-  int nameFont = (nameH < 45) ? HEAVY[random(4)] : random(NUM_FONTS);
-  int cityFont = (cityH < 30) ? HEAVY[random(4)] : random(NUM_FONTS);
-
-  renderTextMask(activeName(), fonts56[nameFont],
-                 nameMask, nameInkX, nameInkY, nameInkW, nameInkH);
-  renderTextMask(activeCity(), fonts32[cityFont],
-                 cityMask, cityInkX, cityInkY, cityInkW, cityInkH);
-  Serial.printf("[typo] '%s' f=%d ink=%dx%d | '%s' f=%d ink=%dx%d | pad=%d nameH=%d cityH=%d\n",
-                activeName(), nameFont, nameInkW, nameInkH,
-                activeCity(), cityFont, cityInkW, cityInkH,
-                layoutPad, nameH, cityH);
 }
 
-// Overlay text (volume / alarm time), re-rendered only when the string changes.
-void cacheOverlayMask(const char* str) {
-  if (strcmp(str, ovCachedStr) == 0) return;
-  strncpy(ovCachedStr, str, sizeof(ovCachedStr) - 1);
-  renderTextMask(str, fonts56[0], ovMask, ovInkX, ovInkY, ovInkW, ovInkH);
+void drawStationIdentity(uint16_t inkName, uint16_t inkCity, uint8_t alpha) {
+  static int shownKey = -1, pad, gap, nameH, cityH;
+  static const Typeface *nameFace, *cityFace;
+  static DisplayType name, city;
+  int key = activeKey();
+  if (key != shownKey) {
+    shownKey = key;
+    pad = theme == THEME_POSTER ? random(10, 18) : random(24, 44);   // posters are crammed
+    gap = random(6, 11);
+    int h = SH - 2 * pad;
+    bool alone = !activeCity()[0];                                   // QUIET is nowhere
+    nameH = alone ? h : (h - gap) * random(52, 70) / 100;
+    cityH = h - gap - nameH;
+    nameFace = rollFace(activeName(), SW - 2 * pad, nameH);
+    do cityFace = rollFace(activeCity(), SW - 2 * pad, cityH); while (cityFace == nameFace);
+  }
+  drawDisplay(name, activeName(), nameFace, pad, pad, SW - 2 * pad, nameH, inkName, alpha);
+  drawDisplay(city, activeCity(), cityFace, pad, pad + nameH + gap, SW - 2 * pad, cityH, inkCity, alpha);
 }
 
-// Second overlay slot: the confirm screens set their title as TWO stretched
-// display lines, so they need two cached masks at once.
-TFT_eSprite ov2Mask = TFT_eSprite(&tft);
-int ov2InkX, ov2InkY, ov2InkW, ov2InkH;
-char ov2CachedStr[16] = "";
-void cacheOverlay2Mask(const char* str) {
-  if (strcmp(str, ov2CachedStr) == 0) return;
-  strncpy(ov2CachedStr, str, sizeof(ov2CachedStr) - 1);
-  renderTextMask(str, fonts56[0], ov2Mask, ov2InkX, ov2InkY, ov2InkW, ov2InkH);
+// ── Motion ───────────────────────────────────────────────
+static float g_dt = 33;                       // ms since the previous frame
+
+// Ease toward a target, at the same pace whatever the frame rate.
+static float glide(float from, float to, float tauMs) {
+  float v = from + (to - from) * (1.0f - expf(-g_dt / tauMs));
+  return fabsf(to - v) < 0.004f ? to : v;
+}
+static float smooth(float t) {
+  t = constrain(t, 0.0f, 1.0f);
+  return t * t * (3 - 2 * t);
+}
+
+// Turning past the end of something: it gives a little and springs back. That
+// says "this is the end" where doing nothing says "I'm broken".
+static volatile float g_nudge = 0;            // px, set by the knob, decays here
+static float nudged() {
+  float n = g_nudge;
+  g_nudge = fabsf(n) < 0.3f ? 0 : n * expf(-g_dt / 70.0f);
+  return n;
+}
+
+// One screen melts into the next. The sprite still holds the last frame when a
+// new one starts, so that's the picture we come from, even halfway a dissolve.
+static uint16_t* dissolveFrom = nullptr;
+static uint32_t  dissolveT0 = 0, dissolveMs = 0;
+
+static void dissolveStart(uint32_t ms) {
+  if (!dissolveFrom) dissolveFrom = (uint16_t*)heap_caps_malloc(SW * SH * 2, MALLOC_CAP_SPIRAM);
+  if (!dissolveFrom) return;                  // then it's a cut, like before
+  memcpy(dissolveFrom, spr.getPointer(), SW * SH * 2);
+  dissolveT0 = millis();
+  dissolveMs = ms;
+}
+
+static void dissolveApply() {
+  if (!dissolveMs) return;
+  uint32_t age = millis() - dissolveT0;
+  if (age >= dissolveMs) { dissolveMs = 0; return; }
+  uint32_t k = (uint32_t)(smooth((float)age / dissolveMs) * 32);
+  uint16_t* fb = (uint16_t*)spr.getPointer();
+  for (int i = 0; i < SW * SH; i++) {
+    if (fb[i] == dissolveFrom[i]) continue;
+    // Both colours spread out over 32 bits: three channels in one multiply.
+    uint32_t a = swap16(dissolveFrom[i]), b = swap16(fb[i]);
+    a = (a | a << 16) & 0x07E0F81F;
+    b = (b | b << 16) & 0x07E0F81F;
+    a = (a * (32 - k) + b * k) >> 5 & 0x07E0F81F;
+    fb[i] = swap16((uint16_t)(a | a >> 16));
+  }
+}
+
+// Help for whoever hesitates: it fades in after a few seconds without input and
+// is gone at the first touch. The screens themselves stay free of narration.
+static void drawHint(const char* s, float cx, float y) {
+  float t = ((float)(int32_t)(millis() - uiLastInputMs) - 2500) / 500;
+  if (t > 0) drawText(s, UI_BODY, cx, y, (uint8_t)(smooth(t) * 215), g_inkText, 0);
 }
 
 // ── Small UI bits ────────────────────────────────────────
-void drawBatteryIcon(int x, int y, int pct) {
-  // pct -1 = battery known to exist but never yet measured (fresh flash on
-  // USB): draw the shell + bolt, skip fill and number.
-  int w = 20, h = 10;
-  spr.drawRoundRect(x, y, w, h, 2, g_inkPri);
-  spr.fillRect(x + w, y + 3, 2, 4, g_inkPri);
-  int fillW = pct < 0 ? 0 : ((w - 4) * pct + 50) / 100;
-  if (fillW > 0) spr.fillRect(x + 2, y + 2, fillW, h - 4, g_inkPri);
+void drawBatteryIcon(int right, int cy, int pct) {
+  const int w = 24, h = 12, x = right - w - 3, y = cy - h / 2;
+  spr.drawSmoothRoundRect(x, y, 4, 3, w - 1, h - 1, g_inkPri, spr.readPixel(x + w / 2, cy));
+  spr.fillRect(right - 2, cy - 2, 2, 4, g_inkPri);
+  if (pct < 0) return;                        // there, but not measured yet
+  int fill = max(2, ((w - 6) * pct + 50) / 100);
+  spr.fillRect(x + 3, y + 3, fill, h - 6, g_inkPri);
   // The number does the talking — icon fill alone was too quiet a warning.
-  if (pct >= 0) {
-    char b[8]; snprintf(b, sizeof(b), "%d%%", pct);
-    spr.setTextDatum(TR_DATUM);
-    spr.setFreeFont(uiFontLabel());
-    spr.setTextColor(g_inkPri);
-    spr.drawString(b, x - 5, y - 1);
-  }
+  char b[8]; snprintf(b, sizeof(b), "%d%%", pct);
+  drawText(b, UI_LABEL, x - 6, cy, 255, g_inkPri, 1);
 }
 
 // ── Loading edge glow ────────────────────────────────────
@@ -1221,7 +1182,7 @@ void drawLoadingEdge() {
   }
 }
 
-// ── Info cards (settings screens ported from globo-eink) ─
+// ── Info cards ───────────────────────────────────────────
 // MEASURED on Tycho's board (2026-07-18): with USB plugged the VBAT divider
 // reads the USB rail — 4.86V — with OR without a cell attached. On USB the
 // board cannot even tell IF a battery is inserted, let alone its charge
@@ -1232,110 +1193,91 @@ bool onUsbPower()     { return g_batMvEma >= 4500.0f; }
 bool batteryPresent() { return g_batMvEma > 2500.0f && g_batMvEma < 4400.0f; }
 bool menuVisible(int idx) { return idx != MI_BATTERY || batteryPresent(); }
 
-// Step the selection to the next visible item; clamps at the ends (no wrap) so
-// nothing scrolls past the first/last item.
+// Step the selection to the next visible item; clamps at the ends (no wrap),
+// where the list gives a little (g_nudge).
 void menuStep(int delta) {
   int dir = delta > 0 ? 1 : -1;
   for (int s = 0; s < abs(delta); s++) {
     int i = menuIdx;
-    while (true) {
-      int ni = i + dir;
-      if (ni < 0 || ni >= MENU_COUNT) return;   // at an end
-      i = ni;
-      if (menuVisible(i)) { menuIdx = i; break; }
-    }
+    do i += dir; while (i >= 0 && i < MENU_COUNT && !menuVisible(i));
+    if (i < 0 || i >= MENU_COUNT) { g_nudge = -14.0f * dir; return; }
+    menuIdx = i;
   }
 }
 
-
-// Dimmed uppercase "BACK" with a small left-arrow icon, centred at row y.
-void drawBackHint(int y) {
-  spr.setFreeFont(uiFontLabel());
-  spr.setTextDatum(ML_DATUM);
-  const int aw = 16;                         // arrow + gap
-  int tw = spr.textWidth("BACK");
-  int x  = (SW - (aw + tw)) / 2;
-  spr.fillTriangle(x, y, x + 9, y - 6, x + 9, y + 6, g_inkDim);   // ◄
-  spr.setTextColor(g_inkDim);
-  spr.drawString("BACK", x + aw, y);
+// The iPod wheel: rows ride past the middle on `at` (a row number, fractions
+// included), and a row grows from list size to full size as it arrives. Growing,
+// not swapping: the letters are outlines, every size in between exists.
+static float wheelRow(float d, float rowH, float* y, uint8_t* alpha, float* px) {
+  float away = fabsf(d);
+  float sel  = smooth(1.0f - away / 0.8f);
+  *y     = SH / 2.0f + d * rowH;
+  *px    = lroundf((UI_ROW.px + (UI_BIG.px - UI_ROW.px) * sel) / 0.75f) * 0.75f;
+  float a = away <= 1.0f ? 255.0f - 75.0f * away : 180.0f * (1.75f - away) / 0.75f;
+  *alpha = (uint8_t)constrain(a, 0.0f, 255.0f);
+  return sel;
 }
 
-// Info screens live on the themed field like everything else — themed inks,
-// no white card. Title big-and-centred, values below, a dim BACK hint at foot.
-void drawInfoScreen(const char* title, const String& l1, const String& l2, const String& l3) {
-  spr.setTextDatum(TC_DATUM);
-  spr.setTextColor(g_inkPri);
-  spr.setFreeFont(uiFontRow());
-  spr.drawString(title, SW / 2, 20);
-  spr.setFreeFont(uiFontBody());
-  spr.drawString(l1, SW / 2, 62);
-  spr.drawString(l2, SW / 2, 88);
-  spr.drawString(l3, SW / 2, 114);
-  drawBackHint(152);
+void drawMenu() {
+  static float at = 0;
+  // Row positions in visible-row space (the battery item can be hidden).
+  int rowOf[MENU_COUNT], rows = 0, selRow = 0;
+  for (int i = 0; i < MENU_COUNT; i++) {
+    rowOf[i] = rows;
+    if (i == menuIdx) selRow = rows;
+    if (menuVisible(i)) rows++;
+  }
+  at = g_lastRenderMode == MODE_MENU ? glide(at, selRow, 75) : selRow;   // no slide on entry
+  float give = nudged();
+
+  for (int i = 0; i < MENU_COUNT; i++) {
+    if (!menuVisible(i)) continue;
+    float d = rowOf[i] - at, y, px;
+    uint8_t alpha;
+    if (fabsf(d) > 1.75f) continue;
+    float sel = wheelRow(d, 42, &y, &alpha, &px);
+    TextStyle st = {&RobotoBlack, px};
+    // The network row says what it IS from afar ("Remote control") and where to
+    // GO once you arrive: settled in the middle it reads as the address.
+    if (i == MI_NETWORK && WiFi.status() == WL_CONNECTED) {
+      float there = smooth((sel - 0.5f) * 2);
+      drawText(menuLabel(i),  st, SW / 2, y + give, (uint8_t)(alpha * (1 - there)), g_inkPri, 0);
+      drawText("globo.local", st, SW / 2, y + give, (uint8_t)(alpha * there), g_inkPri, 0);
+    } else {
+      drawText(menuLabel(i), st, SW / 2, y + give, alpha, g_inkPri, 0);
+    }
+  }
+  // Battery lives in ONE place: top-right of the menu, icon + percentage. The
+  // 3% graceful shutdown in loop() still protects the cell.
+  if (batteryPresent()) drawBatteryIcon(SW - 12, 16, g_batPct);
 }
 
 // Pressing "globo.local" in the menu lands here: a scannable QR of the web
-// remote — point the phone, get the controls. globo.local is THE address;
-// the raw IP hides behind a knob turn for when mDNS lets you down. QR stays
-// dark-on-white regardless of theme (scanners need contrast + quiet zone).
+// remote — point the phone, get the controls. globo.local is THE address; the
+// raw IP hides behind a knob turn for when mDNS lets you down. The QR stays
+// dark-on-white whatever the poster (scanners need contrast + quiet zone).
 bool g_netShowIp = false;
 
-void drawNetworkCard() {
-  if (WiFi.status() != WL_CONNECTED) {
-    // Live watcher status, not a shrug. The card animates through the search
-    // cycle (searching → joining → countdown to the next pass) so on the road
-    // you can SEE the device looking for your hotspot — and click to skip the
-    // wait. Only the no-networks-saved case still points at WiFi reset.
-    static const char* dots[4] = {"", ".", "..", "..."};
-    String l1, l2;
-    if (wwState == WW_SCANNING) {
-      l1 = String("searching") + dots[(millis() / 350) % 4];
-      l2 = String(g_savedNetCount) + " remembered network" + (g_savedNetCount == 1 ? "" : "s");
-    } else if (wwState == WW_JOINING) {
-      l1 = "joining " + wwSsid + dots[(millis() / 350) % 4];
-      l2 = "";
-    } else if (g_savedNetCount <= 0) {
-      l1 = "no networks saved";
-      l2 = "WiFi reset sets one up";
-    } else {
-      l1 = wwLastResult[0] ? wwLastResult : "offline";
-      int32_t waitMs = (int32_t)(wwNextMs - millis());
-      l2 = (wwState == WW_WAIT && waitMs > 0)
-             ? "next search in " + String((waitMs + 999) / 1000) + "s"
-             : String(g_savedNetCount) + " remembered network" + (g_savedNetCount == 1 ? "" : "s");
-    }
-    spr.setTextDatum(TC_DATUM);
-    spr.setTextColor(g_inkPri);
-    spr.setFreeFont(uiFontRow());
-    spr.drawString("NETWORK", SW / 2, 20);
-    spr.setFreeFont(uiFontBody());
-    spr.drawString(l1, SW / 2, 62);
-    spr.drawString(l2, SW / 2, 88);
-    drawTextAlpha(g_savedNetCount > 0 ? "click: search now   hold: back"
-                                      : "click: back",
-                  uiFontBody(), 148, 150, g_inkDim);
-    return;
-  }
-  String url = g_netShowIp ? "http://" + WiFi.localIP().toString()
-                           : "http://globo.local";
-
+static void drawQr(const char* text) {        // sets g_qrX0
   esp_qrcode_config_t cfg{};
   cfg.display_func = qrDisplayCb;
   cfg.max_qrcode_version = 3;
   cfg.qrcode_ecc_level = ESP_QRCODE_ECC_LOW;
-  g_qrMargin = 8;
-  esp_qrcode_generate(&cfg, url.c_str());   // draws card + code, sets g_qrX0
+  esp_qrcode_generate(&cfg, text);
+}
 
-  // Just the address and the code — no label, no narration (Tycho).
-  int cx = (g_qrX0 - g_qrMargin) / 2;   // text column left of the code
-  if (g_netShowIp) {
-    drawTextAlpha(WiFi.localIP().toString().c_str(), uiFontRow(), 62, 255, g_inkPri, cx);
-    drawTextAlpha("turn for url", uiFontBody(), 94, 150, g_inkDim, cx);
-  } else {
-    drawTextAlpha("globo.local", uiFontRow(), 62, 255, g_inkPri, cx);
-    drawTextAlpha("turn for ip", uiFontBody(), 94, 150, g_inkDim, cx);
+void drawNetworkCard() {
+  if (WiFi.status() != WL_CONNECTED) {        // the hub takes over in a moment
+    drawBusy("Looking for WiFi", UI_ROW, SW / 2, SH / 2, 255, g_inkPri);
+    return;
   }
-  drawTextAlpha("click: back", uiFontBody(), 122, 140, g_inkDim, cx);
+  String addr = g_netShowIp ? WiFi.localIP().toString() : String("globo.local");
+  drawQr(("http://" + addr).c_str());
+  // Just the address and the code — no label, no narration (Tycho).
+  float cx = (g_qrX0 - g_qrMargin) / 2.0f;
+  drawText(addr.c_str(), UI_ROW, cx, SH / 2, 255, g_inkPri, 0);
+  drawHint(g_netShowIp ? "turn: name" : "turn: IP address", cx, SH / 2 + 28);
+  drawHint("press: back", cx, SH / 2 + 50);
 }
 
 // ── The offline hub screen: SEARCH | SETUP ───────────────
@@ -1344,76 +1286,76 @@ void drawNetworkCard() {
 // by one (empty when nothing is saved, by design). SETUP is the join-QR for
 // the Globo-Setup AP with its captive setup page. Tap or turn flips the tab;
 // hold reaches TURN OFF (the only other place you can go while offline).
-void drawWifiHub() {
-  spr.setTextDatum(TL_DATUM);
-  spr.setFreeFont(uiFontLabel());
-  int x = 18, y = 24;
-  spr.setTextColor(hubTab == 0 ? g_inkPri : g_inkDim);
-  spr.drawString("SEARCH", x, y - 10);
-  int w1 = spr.textWidth("SEARCH");
-  spr.setTextColor(hubTab == 1 ? g_inkPri : g_inkDim);
-  spr.drawString("SETUP", x + w1 + 20, y - 10);
-  int ux = hubTab ? x + w1 + 20 : x;
-  int uw = hubTab ? spr.textWidth("SETUP") : w1;
-  spr.fillRect(ux, y + 12, uw, 3, g_inkPri);   // active-tab underline
+void drawTabs(const char* left, const char* right, float at, float xL, float xR, float y) {
+  float wL = textWidth(left, UI_LABEL), wR = textWidth(right, UI_LABEL);
+  drawText(left,  UI_LABEL, xL, y, (uint8_t)(255 - 110 * at), g_inkPri, 0);
+  drawText(right, UI_LABEL, xR, y, (uint8_t)(145 + 110 * at), g_inkPri, 0);
+  float w = wL + (wR - wL) * at, x = xL + (xR - xL) * at - w / 2;   // the marker slides over
+  spr.fillSmoothRoundRect((int)lroundf(x), (int)y + 11, (int)lroundf(w), 3, 1, g_inkPri);
+}
 
+void drawWifiHub() {
+  static float tab = 0;
+  tab = g_lastRenderMode == MODE_WIFI_HUB ? glide(tab, hubTab, 70) : hubTab;
+  float half = textWidth("SEARCH", UI_LABEL) / 2.0f, wR = textWidth("SETUP", UI_LABEL);
+  drawTabs("SEARCH", "SETUP", tab, 16 + half, 16 + 2 * half + 20 + wR / 2, 20);
+
+  // What the watcher is up to, in one line. A wrong password has to be said out
+  // loud: it used to look exactly like "still searching", for ever.
+  static DisplayType top, bottom;
+  bool busy = wwState == WW_JOINING;
+  char who[33];
+  portENTER_CRITICAL(&scanMux);
+  memcpy(who, wwJoinName, sizeof(who));
+  portEXIT_CRITICAL(&scanMux);
   if (hubTab == 1) {
     // SETUP: the ask IS the poster — "SCAN / ME IN" in stretched display
     // type beside the QR; the AP name (or live join feedback) underneath.
-    String wifiURI = "WIFI:T:nopass;S:" + String(WIFI_AP_NAME) + ";;";
-    esp_qrcode_config_t cfg{};
-    cfg.display_func = qrDisplayCb;
-    cfg.max_qrcode_version = 3;
-    cfg.qrcode_ecc_level = ESP_QRCODE_ECC_LOW;
-    g_qrMargin = 8;
-    esp_qrcode_generate(&cfg, wifiURI.c_str());
-    int bw = g_qrX0 - g_qrMargin - 30;   // left column width
-    cacheOverlayMask("SCAN");
-    blitMask(ovMask, ovInkX, ovInkY, ovInkW, ovInkH, 16, 46, bw, 40, g_inkPri);
-    cacheOverlay2Mask("ME IN");
-    blitMask(ov2Mask, ov2InkX, ov2InkY, ov2InkW, ov2InkH, 16, 94, bw, 40, g_inkPri);
-    int cx = (g_qrX0 - g_qrMargin) / 2;
-    bool phone = WiFi.softAPgetStationNum() > 0;
-    drawTextAlpha(phone ? "phone connected" : WIFI_AP_NAME,
-                  uiFontBody(), 152, 200, g_inkSec, cx);
+    drawQr(("WIFI:T:nopass;S:" + String(WIFI_AP_NAME) + ";;").c_str());
+    int w = g_qrX0 - g_qrMargin - 32;         // left column
+    float cx = 16 + w / 2.0f;
+    drawDisplay(top,    "SCAN",  &RobotoBlack, 16, 46, w, 40, g_inkPri, 255);
+    drawDisplay(bottom, "ME IN", &RobotoBlack, 16, 94, w, 40, g_inkPri, 255);
+    if (busy)                            drawBusy("joining", UI_BODY, cx, 152, 255, g_inkText);
+    else if (wwJoin == JOIN_PASSWORD)    drawText("wrong password", UI_BODY, cx, 152, 255, g_inkText, 0);
+    else drawText(WiFi.softAPgetStationNum() > 0 ? "look at your phone" : WIFI_AP_NAME,
+                  UI_BODY, cx, 152, 255, g_inkText, 0);
+    return;
+  }
+  // SEARCH: "LOOKING / FOR WIFI" edge to edge, the hunt itself as a soft
+  // line underneath — joining status or the remembered names ticking past.
+  // Nothing saved → nothing to look for → the field stays empty (by design).
+  int n = min(g_savedNetCount, 8);
+  if (n <= 0) return;
+  drawDisplay(top,    "LOOKING",  &RobotoBlack, 16, 46, SW - 32, 40, g_inkPri, 255);
+  drawDisplay(bottom, "FOR WIFI", &RobotoBlack, 16, 94, SW - 32, 40, g_inkPri, 255);
+  if (busy) {
+    drawBusy(fitText((String("joining ") + who).c_str(), UI_BODY, SW - 60).c_str(), UI_BODY, SW / 2, 152, 255, g_inkText);
+  } else if (wwJoin == JOIN_PASSWORD) {
+    drawText(fitText((String("wrong password for ") + who).c_str(), UI_BODY, SW - 32).c_str(),
+             UI_BODY, SW / 2, 152, 255, g_inkText, 0);
   } else {
-    // SEARCH: "LOOKING / FOR WIFI" edge to edge, the hunt itself as a soft
-    // line underneath — joining status or the remembered names ticking past.
-    // Nothing saved → nothing to look for → the field stays empty (by design).
-    int n = min(g_savedNetCount, 8);
-    if (n > 0) {
-      cacheOverlayMask("LOOKING");
-      blitMask(ovMask, ovInkX, ovInkY, ovInkW, ovInkH, 24, 46, SW - 48, 40, g_inkPri);
-      cacheOverlay2Mask("FOR WIFI");
-      blitMask(ov2Mask, ov2InkX, ov2InkY, ov2InkW, ov2InkH, 24, 94, SW - 48, 40, g_inkPri);
-      static const char* dots[4] = {"", ".", "..", "..."};
-      if (wwState == WW_JOINING) {
-        String st = "joining " + wwSsid + dots[(millis() / 350) % 4];
-        drawTextAlpha(st.c_str(), uiFontBody(), 152, 220, g_inkSec);
-      } else {
-        uint32_t per = 1600, t = millis() % (per * n);
-        int idx = (int)(t / per);
-        float ph = (t % per) / (float)per;
-        uint8_t a = 30 + (uint8_t)(sinf(ph * (float)PI) * 200.0f);
-        char nm[33];
-        portENTER_CRITICAL(&scanMux);
-        memcpy(nm, g_savedSsids[idx], sizeof(nm));
-        portEXIT_CRITICAL(&scanMux);
-        nm[32] = '\0';
-        drawTextAlpha(nm, uiFontBody(), 150, a, g_inkSec);
-      }
-    }
+    const uint32_t per = 1600;
+    uint32_t t = millis() % (per * n);
+    char nm[33];
+    portENTER_CRITICAL(&scanMux);
+    memcpy(nm, g_savedSsids[t / per], sizeof(nm));
+    portEXIT_CRITICAL(&scanMux);
+    nm[32] = '\0';
+    float breath = sinf((t % per) / (float)per * (float)PI);
+    drawText(fitText(nm, UI_BODY, SW - 32).c_str(), UI_BODY, SW / 2, 152,
+             (uint8_t)(60 + breath * 195), g_inkText, 0);
   }
 }
 
 void drawBatteryCard() {
   // Only reachable while running on the cell (the menu row hides on USB).
-  drawInfoScreen("BATTERY",
-                 String(g_batMvEma / 1000.0f, 2) + " V",
-                 String(g_batPct) + " %",
-                 g_batCharging ? "Charging" : "On battery");
+  static DisplayType number;
+  char b[24]; snprintf(b, sizeof(b), "%d%%", max(0, g_batPct));
+  drawDisplay(number, b, &RobotoBlack, 60, 30, SW - 120, 78, g_inkPri, 255);
+  snprintf(b, sizeof(b), "%s \u00B7 %.2f V", g_batCharging ? "charging" : "on battery", g_batMvEma / 1000.0f);
+  drawText(b, UI_BODY, SW / 2, 134, 255, g_inkText, 0);
 }
-
 
 // Themed No/Yes confirmation — destructive actions get a deliberate pause.
 // One friendly question set as TWO stretched display lines (the same type as
@@ -1421,242 +1363,176 @@ void drawBatteryCard() {
 // no control narration (Tycho) — just the question and No/Yes; the selected
 // answer carries full ink at display size, the other recedes.
 void drawConfirmScreen(const char* line1, const char* line2, bool yesSelected) {
-  cacheOverlayMask(line1);
-  blitMask(ovMask, ovInkX, ovInkY, ovInkW, ovInkH, 24, 12, SW - 48, 52, g_inkPri);
-  cacheOverlay2Mask(line2);
-  blitMask(ov2Mask, ov2InkX, ov2InkY, ov2InkW, ov2InkH, 24, 70, SW - 48, 52, g_inkPri);
-
-  const int y = 148;
-  spr.setTextDatum(MC_DATUM);
+  static DisplayType top, bottom;
+  static float yes = 0;
+  yes = g_lastRenderMode == uiMode ? glide(yes, yesSelected, 60) : yesSelected;
+  drawDisplay(top,    line1, &RobotoBlack, 16, 16, SW - 32, 50, g_inkPri, 255);
+  drawDisplay(bottom, line2, &RobotoBlack, 16, 74, SW - 32, 50, g_inkPri, 255);
   for (int i = 0; i < 2; i++) {
-    int cx = SW / 2 + (i == 0 ? -64 : 64);
-    bool sel = (i == 1) == yesSelected;
-    spr.setFreeFont(sel ? uiFontBig() : uiFontRow());
-    spr.setTextColor(sel ? g_inkPri : g_inkDim);
-    spr.drawString(i == 0 ? "No" : "Yes", cx, y);
+    float sel = smooth(i ? yes : 1 - yes);
+    TextStyle st = {&RobotoBlack, lroundf((UI_ROW.px + (UI_BIG.px - UI_ROW.px) * sel) / 0.75f) * 0.75f};
+    drawText(i ? "Yes" : "No", st, SW / 2 + (i ? 64 : -64), 148, (uint8_t)(150 + 105 * sel), g_inkPri, 0);
+  }
+}
+
+// ── Browse ───────────────────────────────────────────────
+// Two wheels side by side: radio left, soundscape right. The active one shows
+// its neighbours and carries full ink; the other recedes. Both have an OFF
+// entry, so any combination — including silence — is composable by hand.
+static void drawBrowseColumn(float& at, int sel, int count, float active, float cx,
+                             BrowseEntry entry) {
+  // Both wheels go round: the short way from the last one to the first.
+  float d = sel - at;
+  if (d >  count / 2.0f) at += count;
+  if (d < -count / 2.0f) at -= count;
+  at = glide(at, sel, 70);
+  int mid = (int)lroundf(at);
+  for (int k = mid - 2; k <= mid + 2; k++) {
+    float off = k - at, away = fabsf(off);
+    if (away > 1.6f) continue;
+    const char *name, *place;
+    entry(((k % count) + count) % count, name, place);
+    // Around the selected one there's room for its city; the rest closes up.
+    float y = 88 + off * 40 + (off > 0 ? 1 : -1) * smooth(away) * (off > 0 ? 12 : 0);
+    float a = away <= 1 ? 1 - 0.55f * away : 0.45f * (1.6f - away) / 0.6f;
+    a *= away < 0.5f ? 0.5f + 0.5f * active : active;      // the resting wheel shows one
+    drawText(name, UI_ROW, cx, y, (uint8_t)(255 * a), g_inkPri, 0);
+    float near = smooth(1 - away * 2.5f) * (0.5f + 0.5f * active);
+    drawText(place, UI_BODY, cx, y + 23, (uint8_t)(255 * near), g_inkText, 0);
+  }
+}
+
+void drawBrowse() {
+  static float atL = 0, atR = 0, col = 0;
+  if (g_lastRenderMode != MODE_BROWSE) { atL = browseRadio; atR = browseBed; col = browseCol; }
+  col = glide(col, browseCol, 70);
+  const float cxL = SW / 4 + 2, cxR = SW - cxL;
+  drawTabs("RADIO", "SOUNDSCAPE", col, cxL, cxR, 18);
+  drawBrowseColumn(atL, browseRadio, STATION_COUNT + 1, 1 - col, cxL,
+                   [](int i, const char*& name, const char*& place) {
+    name  = i ? STATIONS[i - 1].name : "OFF";
+    place = i ? STATIONS[i - 1].city : "no radio";
+  });
+  drawBrowseColumn(atR, browseBed, MIX_COUNT + 1, col, cxR,
+                   [](int i, const char*& name, const char*& place) {
+    name  = i ? MIXES[i - 1].name  : "OFF";
+    place = i ? MIXES[i - 1].place : "no soundscape";
+  });
+  drawHint(browseCol ? "press: radio" : "press: soundscape", browseCol ? cxL : cxR, 134);
+  drawHint("hold: done", browseCol ? cxL : cxR, 154);
+}
+
+// ── Armed ────────────────────────────────────────────────
+// Surprise mode: only the alarm time, turn to set it. The station is a secret
+// picked at trigger. The line underneath keeps it from being read as a clock,
+// and answers what everyone works out in bed anyway.
+void drawArmed() {
+  static DisplayType number;
+  char big[8], line[40];
+  if (armedEditVol) {
+    snprintf(big, sizeof(big), "%d", alarmWakeVol * 100 / 21);
+    snprintf(line, sizeof(line), "wake-up volume");
+    drawDisplay(number, big, &RobotoBlack, 70, 34 + nudged(), SW - 140, 78, g_inkPri, 255);
+  } else {
+    snprintf(big, sizeof(big), "%02d:%02d", alarmHour, alarmMinute);
+    long s = secondsUntilAlarm();
+    int m = (int)((s + 59) / 60);
+    if (s < 0)       snprintf(line, sizeof(line), "alarm");       // no clock yet
+    else if (m < 60) snprintf(line, sizeof(line), "wakes you in %d min", m);
+    else             snprintf(line, sizeof(line), "wakes you in %d h %02d", m / 60, m % 60);
+    drawDisplay(number, big, &RobotoBlack, 20, 34, SW - 40, 78, g_inkPri, 255);
+  }
+  drawText(line, UI_BODY, SW / 2, 138, 255, g_inkText, 0);
+}
+
+// Once, on a Globo that has just found its first WiFi: the whole manual.
+void drawTips() {
+  static const char* const TIP[3][2] = {
+    {"TURN", "volume"}, {"PRESS", "another country"}, {"HOLD", "menu"}};
+  for (int i = 0; i < 3; i++) {
+    drawText(TIP[i][0], UI_ROW,  122, 43 + i * 42, 255, g_inkPri, 1);
+    drawText(TIP[i][1], UI_BODY, 138, 43 + i * 42, 255, g_inkText, -1);
   }
 }
 
 // Per-stage render profiling, printed with the [ui] heartbeat line
 uint32_t g_gradMs = 0, g_textMs = 0, g_pushMs = 0;
-int g_namePx = 0, g_cityPx = 0;   // pixels the last frame actually painted
 
-// Draw white text centred horizontally at row y, at a given opacity, blending
-// each glyph pixel with the gradient already in the framebuffer — so the
-// gradient shows through at (255-alpha)/255. Used for the dimmed neighbour
-// items in the iPod menu (true 50% opacity, not a flat grey).
-void drawTextAlpha(const char* s, const GFXfont* font, int y, uint8_t alpha,
-                   uint16_t color, int cx) {
-  static TFT_eSprite m = TFT_eSprite(&tft);
-  static bool inited = false;
-  const int MH = 44;
-  if (!inited) { m.setColorDepth(8); m.createSprite(SW, MH); inited = true; }
-  m.fillSprite(TFT_BLACK);
-  m.setFreeFont(font);
-  m.setTextColor(TFT_WHITE);
-  m.setTextDatum(MC_DATUM);
-  m.drawString(s, cx, MH / 2);
-
-  uint8_t*  mb = (uint8_t*)m.getPointer();
-  uint16_t* fb = (uint16_t*)spr.getPointer();
-  if (!mb || !fb) return;
-  int y0 = y - MH / 2;
-  for (int row = 0; row < MH; row++) {
-    int sy = y0 + row;
-    if (sy < 0 || sy >= SH) continue;
-    const uint8_t* mrow = mb + row * SW;
-    uint16_t* frow = fb + sy * SW;
-    for (int x = 0; x < SW; x++) {
-      if (mrow[x]) {   // glyph pixel: blend the ink over whatever is underneath
-        uint16_t bg = swap16(frow[x]);
-        frow[x] = swap16(tft.alphaBlend(alpha, color, bg));
-      }
-    }
-  }
-}
-
-// The now-playing identity: cached stretched typography in the given inks.
-// Shared by the radio screen and the theme picker's live preview.
-void drawStationIdentity(uint16_t inkName, uint16_t inkCity, uint8_t alpha) {
-  cacheTextMasks();
-  int totalH = SH - layoutPad * 2;
-  int nameH = totalH * layoutNamePct / 100;
-  int cityH = totalH - nameH - layoutGap;
-  g_namePx = blitCached(nameBC, nameMask, nameInkX, nameInkY, nameInkW, nameInkH,
-           layoutPad, layoutPad, SW - layoutPad * 2, nameH, inkName, alpha);
-  g_cityPx = blitCached(cityBC, cityMask, cityInkX, cityInkY, cityInkW, cityInkH,
-           layoutPad, layoutPad + nameH + layoutGap, SW - layoutPad * 2, cityH, inkCity, alpha);
-}
+static bool volumeShown() { return (int32_t)(volOverlayUntil - millis()) > 0; }
 
 // ── Main render ──────────────────────────────────────────
 void renderFrame() {
   uint32_t t0 = millis();
+  static uint32_t lastMs = 0;
+  g_dt = (float)min((uint32_t)50, t0 - lastMs);   // after a rest, begin at the beginning
+  lastMs = t0;
 
-  // The theme owns the WHOLE UI: background, ink colors, and the chrome
-  // typeface (see uiFont*). The poster field is flat, so the loading comet
-  // flips to a dark glow when the field is light.
-  // The hub owns its palette: SETUP wears Electric (bright cobalt + black —
-  // the same blue as the phone portal page), SEARCH wears Acid (green +
-  // black). Two genuinely different fields: one glance tells the tabs apart
-  // (Butter vs Electric were both blue — Tycho couldn't tell them apart).
+  // Some screens own their palette. The hub: SETUP wears Electric (the blue of
+  // the phone's setup page), SEARCH wears Acid — one glance tells the tabs apart
+  // (Butter vs Electric were both blue — Tycho couldn't tell them apart). An
+  // armed Globo stands next to a bed: black, whatever the last station wore.
+  bool armed = uiMode == MODE_RADIO && alarmArmed;
   if (uiMode == MODE_WIFI_HUB) posterIdx = hubTab ? 0 : 1;
+  if (armed)                   posterIdx = POSTER_NIGHT;
+
+  // Anything that makes this a different picture, not the same one moving.
+  bool volume = uiMode == MODE_RADIO && !armed && volumeShown();
+  uint32_t scene = uiMode * 8 + (armed ? 1 + armedEditVol : volume ? 3 : g_showTips ? 4 : 0);
+  scene = scene * 31 + posterIdx;
+  scene = scene * 4099 + (uiMode == MODE_RADIO && !armed && !volume ? activeKey() : 0);
+  static uint32_t shownScene = 0;
+  if (scene != shownScene) {
+    dissolveStart(volume ? 90 : 240);         // the knob answers at once
+    shownScene = scene;
+  }
+
   const PosterCombo& pc = POSTER_COMBOS[posterIdx];
   g_edgeDark = false;
   if (theme == THEME_POSTER) {
     renderPosterBg();
     g_inkPri = spr.color565(pc.ink[0], pc.ink[1], pc.ink[2]);
     g_inkSec = spr.color565(pc.ink2[0], pc.ink2[1], pc.ink2[2]);
-    g_inkDim = spr.color565((pc.ink[0] + pc.bg[0]) / 2,      // primary ink
-                            (pc.ink[1] + pc.bg[1]) / 2,      // half-faded
-                            (pc.ink[2] + pc.bg[2]) / 2);     // into the field
+    // Small print gets whichever of the two inks reads best on this field: black
+    // on cobalt is a fine headline, but a poor caption.
+    g_inkText = fieldContrast(pc.bg, pc.ink2) > fieldContrast(pc.bg, pc.ink) ? g_inkSec : g_inkPri;
     g_edgeDark = (pc.bg[0] * 3 + pc.bg[1] * 6 + pc.bg[2]) / 10 > 140;   // light field
   } else {
     renderGradient();
-    g_inkPri = TFT_WHITE;
-    g_inkSec = TFT_WHITE;
-    g_inkDim = spr.color565(150, 150, 150);
+    g_inkPri = g_inkSec = g_inkText = TFT_WHITE;
   }
-  uint16_t inkName = g_inkPri, inkCity = g_inkSec;
   g_gradMs += millis() - t0;
   t0 = millis();
 
-  if (uiMode == MODE_MENU) {
-    // iPod wheel with real motion: the list eases toward the selection
-    // (exponential smoothing, ~90ms time constant), rows fade with distance
-    // from centre, and the selected item crossfades from the list weight up
-    // to the big display face as the wheel settles — no pops anywhere.
-    const int cy = SH / 2, rowH = 40;
-    static float    wheel = 0.0f;
-    static uint32_t wheelLastMs = 0;
-
-    // Row positions in visible-row space (the battery item can be hidden).
-    int rowOf[MENU_COUNT];
-    int rows = 0, selRow = 0;
-    for (int i = 0; i < MENU_COUNT; i++) {
-      rowOf[i] = rows;
-      if (i == menuIdx) selRow = rows;
-      if (menuVisible(i)) rows++;
-    }
-
-    uint32_t nowMs = millis();
-    if (g_lastRenderMode != MODE_MENU) {
-      wheel = (float)selRow;                    // entering: no spurious slide
-    } else {
-      float dtm = (float)min((uint32_t)200, nowMs - wheelLastMs);
-      wheel += ((float)selRow - wheel) * (1.0f - expf(-dtm / 90.0f));
-      if (fabsf((float)selRow - wheel) < 0.02f) wheel = (float)selRow;
-    }
-    wheelLastMs = nowMs;
-
-    for (int i = 0; i < MENU_COUNT; i++) {
-      if (!menuVisible(i)) continue;
-      float d  = (float)rowOf[i] - wheel;
-      float ad = fabsf(d);
-      if (ad > 1.8f) continue;                  // rows fade out past the edge
-      int y = cy + (int)lroundf(d * rowH);
-      float aF  = ad <= 1.0f ? 255.0f - 127.0f * ad : 128.0f * (1.8f - ad) / 0.8f;
-      float sel = 1.0f - constrain(ad / 0.45f, 0.0f, 1.0f);   // selectedness
-      uint8_t aSmall = (uint8_t)constrain(aF * (1.0f - sel), 0.0f, 255.0f);
-      uint8_t aBig   = (uint8_t)constrain(aF * sel,          0.0f, 255.0f);
-      // The network row says what it IS from afar ("Remote control") and
-      // where to GO once you arrive: the big settled word crossfades to the
-      // address itself.
-      const char* small = menuLabel(i);
-      const char* big   = (i == MI_NETWORK && WiFi.status() == WL_CONNECTED)
-                            ? "globo.local" : small;
-      if (aSmall > 4) drawTextAlpha(small, uiFontRow(), y, aSmall, g_inkPri);
-      if (aBig   > 4) drawTextAlpha(big,   uiFontBig(), y, aBig,   g_inkPri);
-    }
-  } else if (uiMode == MODE_INFO_NET) {
-    drawNetworkCard();
-  } else if (uiMode == MODE_INFO_BAT) {
-    drawBatteryCard();
-  } else if (uiMode == MODE_WIFI_RESET) {
-    // Titles live in the display face, which is UPPERCASE-ONLY (0x20-0x5A) —
-    // lowercase or '?' silently vanish ("Reset WiFi?" once drew as "R WF").
-    drawConfirmScreen("FORGET ALL", "WIFI?", wifiResetYes);
-  } else if (uiMode == MODE_OFF_CONFIRM) {
-    drawConfirmScreen("TIME TO", "SLEEP?", powerOffYes);
-  } else if (uiMode == MODE_WIFI_HUB) {
-    drawWifiHub();
-  } else if (uiMode == MODE_BROWSE) {
-    // Split screen: radio column left, soundscape column right. The active
-    // column carries full ink; the other recedes. Both have an OFF entry, so
-    // any combination — including silence — is composable by hand.
-    int cxL = SW / 4 + 4, cxR = 3 * SW / 4 - 4;
-    bool L = browseCol == 0;
-
-    drawTextAlpha("RADIO", uiFontLabel(), 24, L ? 255 : 90, g_inkPri, cxL);
-    drawTextAlpha("SCAPE", uiFontLabel(), 24, L ? 90 : 255, g_inkPri, cxR);
-    // active-column marker: a small filled dot under the label
-    spr.fillCircle(L ? cxL : cxR, 40, 3, g_inkPri);
-
-    uint8_t aL = L ? 255 : 110, aR = L ? 110 : 255;
-    const char* rName = browseRadio == 0 ? "OFF" : STATIONS[browseRadio - 1].name;
-    const char* rCity = browseRadio == 0 ? "quiet"  : STATIONS[browseRadio - 1].city;
-    const char* sName = browseBed == 0 ? "OFF" : MIXES[browseBed - 1].name;
-    const char* sCity = browseBed == 0 ? "no soundscape" : MIXES[browseBed - 1].place;
-    drawTextAlpha(rName, uiFontRow(),  84, aL, g_inkPri, cxL);
-    drawTextAlpha(rCity, uiFontBody(), 110, (uint8_t)(aL * 3 / 4), g_inkSec, cxL);
-    drawTextAlpha(sName, uiFontRow(),  84, aR, g_inkPri, cxR);
-    drawTextAlpha(sCity, uiFontBody(), 110, (uint8_t)(aR * 3 / 4), g_inkSec, cxR);
-
-    // centre divider, quiet
-    for (int y = 26; y < 132; y += 6)
-      spr.drawFastVLine(SW / 2, y, 3, g_inkDim);
-
-    drawTextAlpha("click: switch   hold: back", uiFontBody(), 152, 150, g_inkDim);
-  } else if (uiMode == MODE_ALARM_SET) {
-    // Big stretched alarm time on the gradient, typographic like everything else.
-    char buf[8];
-    snprintf(buf, sizeof(buf), "%02d:%02d", alarmHour, alarmMinute);
-    cacheOverlayMask(buf);
-    blitMask(ovMask, ovInkX, ovInkY, ovInkW, ovInkH, 40, 50, SW - 80, 80, g_inkPri);
-
-    spr.setTextDatum(TC_DATUM);
-    spr.setFreeFont(uiFontLabel());
-    spr.setTextColor(g_inkPri);
-    spr.drawString("SET ALARM", SW / 2, 18);
-    spr.setTextColor(g_inkDim);
-    spr.drawString("press: back", SW / 2, 142);
-  } else if (uiMode == MODE_RADIO && alarmArmed && armedEditVol) {
-    // Setting the wake volume: big stretched percentage, vertically centred.
-    char buf[8];
-    snprintf(buf, sizeof(buf), "%d", volumeLevel * 100 / 21);
-    cacheOverlayMask(buf);
-    blitMask(ovMask, ovInkX, ovInkY, ovInkW, ovInkH, 70, 45, SW - 140, 80, inkName);
-  } else if (uiMode == MODE_RADIO && alarmArmed) {
-    // Surprise mode: armed shows only the target alarm time (rotate to set it),
-    // vertically centred. The station is a secret picked at trigger.
-    char buf[8];
-    snprintf(buf, sizeof(buf), "%02d:%02d", alarmHour, alarmMinute);
-    cacheOverlayMask(buf);
-    blitMask(ovMask, ovInkX, ovInkY, ovInkW, ovInkH, 20, 45, SW - 40, 80, inkName);
-  } else if (millis() < volOverlayUntil) {
-    // Transient volume overlay: big stretched percentage. Pops in instantly
-    // (responsiveness) but dissolves over its last 300ms instead of vanishing.
-    char buf[8];
-    snprintf(buf, sizeof(buf), "%d", volumeLevel * 100 / 21);
-    cacheOverlayMask(buf);
-    uint32_t rem = volOverlayUntil - millis();
-    uint8_t ova = rem >= 300 ? 255 : (uint8_t)(rem * 255 / 300);
-    blitMask(ovMask, ovInkX, ovInkY, ovInkW, ovInkH, 70, 40, SW - 140, 90, inkName, ova);
-    // No "VOLUME" label — the big stretched percentage speaks for itself.
-  } else {
-    // New station identity fades in over 400ms rather than popping.
-    uint32_t age = millis() - g_masksReadyMs;
-    uint8_t inA = age >= 400 ? 255 : (uint8_t)(age * 255 / 400);
-    drawStationIdentity(inkName, inkCity, inA);
-    // Demo mode shows just the station name/city — no "DEMO" label, no counter.
+  switch (uiMode) {
+    case MODE_MENU:        drawMenu(); break;
+    case MODE_INFO_NET:    drawNetworkCard(); break;
+    case MODE_INFO_BAT:    drawBatteryCard(); break;
+    case MODE_WIFI_RESET:  drawConfirmScreen("FORGET ALL", "WIFI?", wifiResetYes); break;
+    case MODE_OFF_CONFIRM: drawConfirmScreen("TIME TO", "SLEEP?", powerOffYes); break;
+    case MODE_WIFI_HUB:    drawWifiHub(); break;
+    case MODE_BROWSE:      drawBrowse(); break;
+    default:
+      if (armed) drawArmed();
+      else if (volume) {
+        // No "VOLUME" label — the big stretched percentage speaks for itself.
+        static DisplayType number;
+        char buf[8];
+        snprintf(buf, sizeof(buf), "%d", volumeLevel * 100 / 21);
+        drawDisplay(number, buf, &RobotoBlack, 70, 40 + nudged(), SW - 140, 90, g_inkPri, 255);
+      }
+      else if (g_showTips) drawTips();
+      else {
+        // Silent (turned all the way down, or the sleep timer ran out)? Then the
+        // poster is out like a light: still there, no longer shouting.
+        static float glow = 1;
+        glow = glide(glow, soundOn() || g_loading || g_streamWanted ? 1.0f : 0.35f, 260);
+        g_glowing = glow != 1.0f && glow != 0.35f;
+        drawStationIdentity(g_inkPri, g_inkSec, (uint8_t)(glow * 255));
+      }
   }
 
-  // Battery lives in ONE place: top-right of the MENU, icon + percentage
-  // (bolt + last-known % while USB hides the cell). Nowhere else — the
-  // full-screen low-battery moment is gone by request; the 3% graceful
-  // shutdown in loop() still protects the cell.
-  if (uiMode == MODE_MENU && batteryPresent()) drawBatteryIcon(SW - 28, 5, g_batPct);
-
   drawLoadingEdge();   // handles its own fade in/out, safe to call always
+  dissolveApply();
   g_textMs += millis() - t0;
   g_lastRenderMode = uiMode;
 
@@ -1671,6 +1547,16 @@ void renderFrame() {
     g_shotRequest = false;
     g_shotReady = g_shotBuf != nullptr;
   }
+}
+
+// Does anything on screen move right now? If not there's no point in drawing it
+// thirty times a second: a poster that just hangs there costs next to nothing,
+// which leaves the core to WiFi and the battery to the music.
+bool screenLively() {
+  return theme == THEME_FLOW ||        // a gradient never hangs still
+         millis() - uiLastInputMs < 1500 || (millis() - uiLastInputMs > 2400 && millis() - uiLastInputMs < 3200) ||
+         g_loading || loadVis >= 0.03f || dissolveMs || g_nudge != 0 || g_glowing || volumeShown() ||
+         uiMode == MODE_WIFI_HUB || g_splashPreview || g_shotRequest;
 }
 
 // ── Battery ──────────────────────────────────────────────
@@ -1825,6 +1711,10 @@ void updateScreenTimeout() {
     if (g_loading) { lastActivityMs = millis(); return; }  // still booting → stay awake
     firstLoadDone = true;                                  // first station is live
   }
+  // Next to the bed it steps back as soon as you let go of the knob.
+  if (screenAwake)
+    g_blTarget = alarmArmed && uiMode == MODE_RADIO && millis() - lastActivityMs > 6000
+                   ? BACKLIGHT_NIGHT : BACKLIGHT_BRIGHT;
   if (screenAwake && millis() - lastActivityMs > SCREEN_TIMEOUT_MS) {
     screenAwake = false;
     g_blTarget = BACKLIGHT_OFF;   // blackout is fine; stay in whatever mode we're in
@@ -1954,48 +1844,78 @@ void applyTone() {
                 constrain(high, -12.0f, 12.0f));
 }
 
+// Stopped on purpose (sleep timer, stop button), and nobody has asked for sound
+// since.
+bool resting() {
+  return !g_streamWanted && !g_placeOn && !g_loading &&
+         !g_connectRequest && !g_placeRequest && !alarmArmed;
+}
+
+// Pick up where we left off: the same station, or the soundscape alone.
+void resumeListening() {
+  if (radioOff) requestRadioOff();
+  else          requestStation(currentStation);
+}
+
 void changeVolume(int delta) {
-  alarmFading = false;   // manual input cancels an in-progress fade
+  bool waking = alarmFading;
+  if (waking) {
+    // A hand on the knob halfway the wake-up fade: go on from what can be heard
+    // now. It used to leap to full volume, at someone who was still half asleep.
+    volumeLevel = alarmLevelNow();
+    alarmFading = false;
+  }
   if (sleepFading) { sleepAtMs = 0; sleepFading = false; }  // knob during the
   // sleep fade = "I'm still listening" — cancel the timer, restore level
   int prev = volumeLevel;
   volumeLevel = constrain(volumeLevel + delta, 0, 21);
+  if (delta && volumeLevel == prev) g_nudge = delta > 0 ? -9.0f : 9.0f;   // that's all there is
   audio.setVolume((uint8_t)volumeLevel);
   if (loudnessComp) applyTone();   // tone tracks level while comp is on
   volSaveAtMs = millis() + 2000;
   volOverlayUntil = millis() + 1500;
 
-  // Live radio: volume 0 stops the stream, turning back up restarts it. Skipped
-  // while armed — there the "volume" is the wake level, not a playing stream.
-  if (!alarmArmed) {
-    if (volumeLevel == 0 && prev != 0)      requestStop();
-    else if (volumeLevel > 0 && prev == 0) {
-      if (radioOff) requestRadioOff();                     // resume the soundscape
-      else          requestStation(currentStation);
-    }
-  }
+  // All the way down stops the stream (and that's how you silence an alarm).
+  // Turning up brings it back, also after the sleep timer has stopped it.
+  if (volumeLevel == 0) { if (prev != 0 || waking) requestStop(); }
+  else if (delta > 0 && !waking && (prev == 0 || resting())) resumeListening();
   Serial.printf("[vol] %d/21\n", volumeLevel);
 }
 
 // ── Alarm (globo-eink concept) ───────────────────────────
-void exitAlarmMode() {
-  uiMode = MODE_RADIO;
+void saveAlarm() {
   prefs.putInt("alarmH", alarmHour);
   prefs.putInt("alarmM", alarmMinute);
-  prefs.putBool("armed", alarmArmed);
-  ovCachedStr[0] = '\0';
-  Serial.printf("[alarm] %02d:%02d %s\n", alarmHour, alarmMinute, alarmArmed ? "armed" : "off");
+  if (wakeVolSet) prefs.putInt("wakeVol", alarmWakeVol);
 }
+
+// How far the wake-up fade has come (volume steps).
+int alarmLevelNow() {
+  uint32_t el = min(millis() - fadeStartMs, (uint32_t)FADE_DURATION_MS);
+  return alarmWakeVol * el / FADE_DURATION_MS;
+}
+
+void changeWakeVolume(int delta) {
+  int v = constrain(alarmWakeVol + delta, WAKE_VOL_MIN, 21);
+  if (delta && v == alarmWakeVol) g_nudge = delta > 0 ? -9.0f : 9.0f;
+  alarmWakeVol = v;
+  wakeVolSet   = true;
+  alarmSaveAtMs = millis() + 1500;
+}
+
+// Wake as loud as the radio plays, unless told otherwise (and never in silence).
+int wakeVolFromRadio() { return volumeLevel > 0 ? max(volumeLevel, WAKE_VOL_MIN) : 12; }
 
 // Arm = fade the stream out, then stop it and wait silently for the alarm time.
 void armAlarm() {
+  if (!wakeVolSet) alarmWakeVol = wakeVolFromRadio();
   alarmArmed     = true;
   alarmSilenced  = true;    // guards reconnect straight away; stream stops after fade
   alarmFadeOut   = true;
   alarmFading    = false;
   armedEditVol   = false;
   g_loading      = false;   // not loading — keep the edge glow off while waiting
-  fadeOutStartMs = millis();
+  fadeOutStartMs = lastAlarmChange = millis();
   prefs.putBool("armed", true);
   Serial.println("[alarm] armed — fading out, stream stops until alarm time");
 }
@@ -2012,18 +1932,24 @@ void disarmAlarm() {
   prefs.putBool("armed", false);
   if (wasWaiting) {
     audio.setVolume((uint8_t)volumeLevel);
-    requestStation(currentStation);   // resume playing
+    if (volumeLevel > 0) resumeListening();
     Serial.println("[alarm] disarmed — resuming radio");
   }
 }
 
+// Five minutes a click; a brisk spin goes by the quarter, so 8:00 to 23:00 isn't
+// ten turns of the knob.
 void adjustAlarm(int detents) {
-  int total = alarmHour * 60 + alarmMinute + detents * 5;
+  static uint32_t last = 0;
+  uint32_t gap = millis() - last;
+  last = millis();
+  int step  = gap < 50 ? 15 : 5;
+  int total = alarmHour * 60 + alarmMinute + detents * step;
+  if (step == 15) total = (total + (detents > 0 ? 0 : 14)) / 15 * 15;   // onto the quarters
   total = ((total % 1440) + 1440) % 1440;
   alarmHour = total / 60;
   alarmMinute = total % 60;
   lastAlarmChange = millis();
-  uiLastInputMs = millis();
 }
 
 // ── Deep sleep (battery) ─────────────────────────────────
@@ -2040,11 +1966,26 @@ long secondsUntilAlarm() {   // raw seconds to the next alarm time, -1 if no clo
   return d;
 }
 
+// Sound and picture go out together, instead of being cut off. (stepBacklight()
+// runs in the UI task; it takes it from here.)
+void fadeAway() {
+  bool audible = soundOn() && !alarmSilenced;
+  screenAwake = false;
+  g_blTarget = BACKLIGHT_OFF;
+  for (int i = 15; i >= 0; i--) {
+    if (audible) audio.setVolume((uint8_t)(volumeLevel * i / 16));
+    delay(50);
+  }
+  for (int i = 0; i < 40 && g_blCurrent > 0; i++) delay(10);
+}
+
 // Blank the panel and drop into deep sleep. Wakes on the encoder button, and —
 // when armed — on a timer a few minutes before the alarm. NVS holds all state.
 void enterDeepSleep() {
   Serial.println("[sleep] entering deep sleep");
   prefs.putInt("volume", volumeLevel);
+  if (alarmArmed) saveAlarm();   // a last turn of the knob may still be waiting
+  fadeAway();
   g_placeOn = false;
   audio.stopSong();
 
@@ -2076,19 +2017,19 @@ void enterDeepSleep() {
 // ── Mode plumbing ────────────────────────────────────────
 void enterMode(UiMode m) {
   uiMode = m;
-  ovCachedStr[0] = '\0';   // force the stretched overlay to re-render
   uiLastInputMs = millis();
 }
 
 void exitToRadio() {
-  if (uiMode == MODE_ALARM_SET) { exitAlarmMode(); return; }   // saves to NVS
   // Offline there is no radio to exit to — every back-out lands on the hub.
   enterMode(WiFi.status() == WL_CONNECTED ? MODE_RADIO : MODE_WIFI_HUB);
 }
 
 void doWifiReset() {
   Serial.println("[wifi] reset requested from menu — wiping and restarting");
+  fadeAway();
   wipeSavedNetworks();
+  prefs.remove("tips");          // whoever sets it up next starts at the beginning
   WiFi.disconnect(true, true);   // also erase the core's stored credentials
   delay(200);
   ESP.restart();
@@ -2096,8 +2037,10 @@ void doWifiReset() {
 
 void menuSelect() {
   switch (menuIdx) {
+    // Straight to what it did: the alarm time, ready to be turned, or the radio
+    // coming back. In the menu nothing told you where to set the time.
     case MI_TOGGLE_ALARM: if (alarmArmed) disarmAlarm(); else armAlarm();
-                          uiLastInputMs = millis(); break;   // stay in the menu
+                          enterMode(MODE_RADIO); break;
     case MI_BROWSE:       browseCol = 0;
                           browseRadio = radioOff ? 0 : currentStation + 1;
                           browseBed = mixAutoSel;
@@ -2121,21 +2064,25 @@ void checkAlarm() {
   struct tm t;
   localtime_r(&now, &t);
 
-  static int lastTriggeredDay = -1;   // one-shot per day
   int nowMin = t.tm_hour * 60 + t.tm_min;
   int almMin = alarmHour * 60 + alarmMinute;
   int diff   = (nowMin - almMin + 1440) % 1440;   // minutes since the alarm time
-  if (diff <= 1 && t.tm_yday != lastTriggeredDay) {   // on the minute (+1 grace for RTC drift)
-    lastTriggeredDay = t.tm_yday;
+  // On the minute (+1 grace for RTC drift), and only a moment that came after the
+  // last change: arm it at 8:00:30 for 8:00 and you mean tomorrow. Once a day used
+  // to be the rule here, which silently skipped the alarm for an afternoon nap.
+  uint32_t since = (uint32_t)(diff * 60 + t.tm_sec) * 1000;
+  if (diff <= 1 && (!lastAlarmChange || millis() - lastAlarmChange > since)) {
     Serial.printf("[alarm] triggered at %02d:%02d — good morning\n", t.tm_hour, t.tm_min);
     alarmPending  = false;
     alarmSilenced = false;
     alarmFadeOut  = false;
     armedEditVol  = false;
-    alarmWakeVol  = volumeLevel > 0 ? volumeLevel : 12;   // never a silent alarm
     alarmArmed    = false;                                 // it's going off — clear armed
     prefs.putBool("armed", false);
+    if (uiMode != MODE_WIFI_HUB) enterMode(MODE_RADIO);
     wakeScreen();
+    volumeLevel = alarmWakeVol;                            // where the fade ends up
+    applyTone();
     audio.setVolume(0);
     alarmFading = true;
     fadeStartMs = millis();
@@ -2159,14 +2106,8 @@ void updateFade() {
   }
   // Alarm firing: fade IN up to the wake volume.
   if (!alarmFading) return;
-  uint32_t elapsed = millis() - fadeStartMs;
-  if (elapsed >= FADE_DURATION_MS) {
-    audio.setVolume((uint8_t)alarmWakeVol);
-    volumeLevel = alarmWakeVol;   // land on the wake volume as the new setting
-    alarmFading = false;
-    return;
-  }
-  audio.setVolume((uint8_t)((uint32_t)alarmWakeVol * elapsed / FADE_DURATION_MS));
+  if (millis() - fadeStartMs >= FADE_DURATION_MS) alarmFading = false;
+  audio.setVolume((uint8_t)(alarmFading ? alarmLevelNow() : alarmWakeVol));
 }
 
 // If a stream never produces audio (or dies), march on to the next station
@@ -2327,6 +2268,16 @@ static uint32_t encLastRotateMs = 0;
 #define ENC_ROTATE_GUARD_MS 200   // ignore switch dips while/just after turning
 #define PRESS_MIN_LOW_MS 60       // GPIO3 must hold LOW this long to count as a click
 
+// Two answers side by side, on a wheel that turns up and down: there's no "right"
+// way to turn. So one gesture flips once, however many clicks it takes; it used to
+// flip at every click, and two of them brought you back to where you were.
+static bool newGesture() {
+  static uint32_t last = 0;
+  bool fresh = millis() - last > 220;
+  last = millis();
+  return fresh;
+}
+
 // All input goes through the EC11: rotate, short press, long press.
 void onRotate(int d) {
   switch (uiMode) {
@@ -2334,52 +2285,38 @@ void onRotate(int d) {
       // Clockwise (up) should increase; the encoder reports that as -d here, so
       // flip it for volume/time. The menu keeps the raw direction (feels right).
       if (alarmArmed) {
-        if (armedEditVol) changeVolume(-d);                        // set wake volume
+        if (armedEditVol) changeWakeVolume(-d);
         else { adjustAlarm(-d); alarmSaveAtMs = millis() + 1500; } // set alarm time
       } else changeVolume(-d);
       break;
-    case MODE_MENU:        menuStep(d); uiLastInputMs = millis(); break;
-    case MODE_ALARM_SET:   adjustAlarm(d); break;
-    case MODE_WIFI_RESET:  wifiResetYes = !wifiResetYes; uiLastInputMs = millis(); break;
-    case MODE_OFF_CONFIRM: powerOffYes = !powerOffYes; uiLastInputMs = millis(); break;
-    case MODE_INFO_NET:    g_netShowIp = !g_netShowIp; uiLastInputMs = millis(); break;
-    case MODE_WIFI_HUB:    hubTab ^= 1; uiLastInputMs = millis(); break;
+    case MODE_MENU:        menuStep(d); break;
+    case MODE_WIFI_RESET:  if (newGesture()) wifiResetYes = !wifiResetYes; break;
+    case MODE_OFF_CONFIRM: if (newGesture()) powerOffYes = !powerOffYes; break;
+    case MODE_INFO_NET:    if (newGesture()) g_netShowIp = !g_netShowIp; break;
+    case MODE_WIFI_HUB:    if (newGesture()) hubTab ^= 1; break;
     case MODE_BROWSE:
       if (browseCol == 0) {
-        browseRadio = (browseRadio + (d > 0 ? 1 : -1) + STATION_COUNT + 1) % (STATION_COUNT + 1);
+        const int n = STATION_COUNT + 1;
+        browseRadio = ((browseRadio + d) % n + n) % n;
         browseConnectAtMs = millis() + 700;   // debounced radio switch
       } else {
-        browseBed = (browseBed + (d > 0 ? 1 : -1) + MIX_COUNT + 1) % (MIX_COUNT + 1);
+        const int n = MIX_COUNT + 1;
+        browseBed = ((browseBed + d) % n + n) % n;
         mixAutoSel = browseBed;               // bed applies live (hook fades)
       }
-      uiLastInputMs = millis(); break;
-    default:               uiLastInputMs = millis(); break;   // info cards ignore rotation
+      break;
+    default: break;   // info cards ignore rotation
   }
 }
 
 void onShortPress() {
   switch (uiMode) {
-    case MODE_RADIO:      if (alarmArmed) { armedEditVol = !armedEditVol; uiLastInputMs = millis(); }  // time ⇄ wake vol
-                          else if (!alarmSilenced) shuffleStation();
+    case MODE_RADIO:      if (alarmArmed) armedEditVol = !armedEditVol;  // time ⇄ wake vol
+                          else shuffleStation();
                           break;
     case MODE_MENU:       menuSelect(); break;
-    case MODE_BROWSE:     browseCol = 1 - browseCol;          // tap: switch column
-                          uiLastInputMs = millis(); break;
-    case MODE_ALARM_SET:
-      // Set-time screen only saves the time; arming is a separate menu toggle.
-      prefs.putInt("alarmH", alarmHour);
-      prefs.putInt("alarmM", alarmMinute);
-      enterMode(MODE_MENU);
-      break;
+    case MODE_BROWSE:     browseCol = 1 - browseCol; break;              // switch column
     case MODE_INFO_NET:
-      // Offline with networks on file: the click is a "search now" button —
-      // skip the countdown and rescan immediately. Back is a long press.
-      if (WiFi.status() != WL_CONNECTED && g_savedNetCount > 0) {
-        wifiWatcherRetryNow();
-        uiLastInputMs = millis();
-        break;
-      }
-      enterMode(MODE_MENU); break;
     case MODE_INFO_BAT:   enterMode(MODE_MENU); break;
     case MODE_WIFI_RESET:
       if (wifiResetYes) doWifiReset();   // does not return
@@ -2393,9 +2330,15 @@ void onShortPress() {
       // Tap flips the tab; landing on SEARCH also skips the scan countdown.
       hubTab ^= 1;
       if (hubTab == 0) wifiWatcherRetryNow();
-      uiLastInputMs = millis();
       break;
   }
+}
+
+// Every touch ends up here: the picture wakes, moves, and drops its hints.
+static void touched() {
+  wakeScreen();
+  uiLastInputMs = millis();
+  if (g_showTips) { g_showTips = false; prefs.putBool("tips", true); }   // got it
 }
 
 void onLongPress() {
@@ -2416,9 +2359,11 @@ void handleEncoder() {
   uint32_t now = millis();
   if (d != 0) {
     encLastRotateMs = now;
-    bool wasAwake = screenAwake;
-    wakeScreen();
-    if (wasAwake) onRotate((int)d);
+    // In the dark the first click only lights the screen, or you'd be turning
+    // something you can't see. Except for the volume: that one you can hear.
+    bool act = screenAwake || (uiMode == MODE_RADIO && !alarmArmed);
+    touched();
+    if (act) onRotate((int)d);
   }
 
   bool sw = digitalRead(PIN_ENC_SW);   // LOW = pressed (INPUT_PULLUP)
@@ -2441,12 +2386,12 @@ void handleEncoder() {
     }
     if (encSwPressMs && !encLongFired && now - encSwPressMs > LONG_PRESS_MS) {
       encLongFired = true;
-      wakeScreen();
+      touched();
       onLongPress();
     }
   } else {                             // released (HIGH)
     if (encSwPressMs && !encLongFired) {
-      wakeScreen();                    // a press while asleep only wakes
+      touched();                       // a press while asleep only wakes
       if (encPressWasAwake) onShortPress();
     }
     encSwStableLowMs = 0;
@@ -2463,36 +2408,36 @@ void handleEncoder() {
 // the odd frame. Only this task touches tft/spr/masks after setup().
 void uiTask(void*) {
   Serial.println("[uiTask] started");
+  uint32_t drawnMs = 0;
   for (;;) {
     stepBacklight();
     bool visible = screenAwake || g_blCurrent > 0;
-    if (visible) {
+    // Thirty frames a second while something moves; a still poster only gets a
+    // look now and then, to pick up what changed without a hand on the knob.
+    if (visible && millis() - drawnMs >= (uint32_t)(screenLively() ? 33 : 250)) {
       uint32_t t0 = millis();
-      static uint32_t lastBlobMs = 0;
-      float blobDt = lastBlobMs ? (t0 - lastBlobMs) / 55.0f : 1.0f;
-      lastBlobMs = t0;
-      // While loading, race the gradient blobs so it's obvious the radio is
-      // busy — eased in/out so the speed-up flows rather than snaps. Pairs with
-      // the side-edge glow (drawLoadingEdge), both driven by g_loading.
-      static float loadFlow = 2.5f;
-      loadFlow += ((g_loading ? 6.0f : 2.5f) - loadFlow) * 0.08f;   // base flow much quicker now
-      blobDt *= loadFlow;
-      animFrame++;
-      updateBlobs(constrain(blobDt, 0.5f, 12.0f));
+      if (theme == THEME_FLOW) {
+        static uint32_t lastBlobMs = 0;
+        float blobDt = lastBlobMs ? (t0 - lastBlobMs) / 55.0f : 1.0f;
+        lastBlobMs = t0;
+        // While loading, race the gradient blobs so it's obvious the radio is
+        // busy — eased in/out so the speed-up flows rather than snaps.
+        static float loadFlow = 2.5f;
+        loadFlow += ((g_loading ? 6.0f : 2.5f) - loadFlow) * 0.08f;
+        updateBlobs(constrain(blobDt * loadFlow, 0.5f, 12.0f));
+      }
       if (g_splashPreview) drawSplashFrame("preview");
       else                 renderFrame();
-      uint32_t dt = millis() - t0;
-      g_renderMsAcc += dt;
+      g_renderMsAcc += millis() - t0;
       g_frameCount++;
-      vTaskDelay(pdMS_TO_TICKS(dt >= 55 ? 5 : 55 - dt));
-    } else {
-      vTaskDelay(pdMS_TO_TICKS(50));
+      drawnMs = t0;
     }
+    vTaskDelay(pdMS_TO_TICKS(visible ? 5 : 30));
   }
 }
 
 // ── Ambience mixer + AGC ─────────────────────────────────
-// Two tasks meet here. The ring's producer (ambService) runs in our pump task,
+// Two tasks meet here. The ring's producer (ambService) runs in the bed task,
 // the consumer (the lib's raw-samples hook) in the library's own decoder task.
 // Hence the one-writer-per-counter rule for ambWr / ambRd / ambSkip.
 static const int16_t IMA_STEPS[89] = {
@@ -2968,8 +2913,8 @@ static void qrDisplayCb(esp_qrcode_handle_t handle) {
   int qrPx = n * g_qrScale;
   g_qrX0 = SW - qrPx - 21;
   g_qrY0 = (SH - qrPx) / 2;
-  spr.fillRoundRect(g_qrX0 - g_qrMargin, g_qrY0 - g_qrMargin,
-                    qrPx + 2 * g_qrMargin, qrPx + 2 * g_qrMargin, 6, TFT_WHITE);
+  spr.fillSmoothRoundRect(g_qrX0 - g_qrMargin, g_qrY0 - g_qrMargin,
+                          qrPx + 2 * g_qrMargin, qrPx + 2 * g_qrMargin, 7, TFT_WHITE);
   for (int y = 0; y < n; y++) {
     for (int x = 0; x < n; x++) {
       if (esp_qrcode_get_module(handle, x, y)) {
@@ -3039,7 +2984,7 @@ void rememberNetwork(const String& ssid, const String& psk) {
   wifiPrefs.putString(wifiPskKey(idx).c_str(),  psk);
   wifiPrefs.putInt(WIFI_KEY_COUNT, (int)creds.size());
   wifiPrefs.end();
-  g_savedNetCount = (int)creds.size();
+  loadSavedNetworks();                 // refreshes the names the hub shows
   Serial.printf("[wifi] remembered SSID='%s' (total=%u)\n",
                 ssid.c_str(), (unsigned)creds.size());
 }
@@ -3062,18 +3007,14 @@ static uint32_t g_splashStartMs = 0;
 
 void drawSplashFrame(const char* status) {
   if (!g_splashStartMs) g_splashStartMs = millis();
-  uint16_t ink, inkDim;
+  const PosterCombo& c = POSTER_COMBOS[posterIdx];
+  uint16_t ink = TFT_WHITE, small = TFT_WHITE;
   if (theme == THEME_POSTER) {
     renderPosterBg();
-    const PosterCombo& c = POSTER_COMBOS[posterIdx];
-    ink    = spr.color565(c.ink[0], c.ink[1], c.ink[2]);
-    inkDim = spr.color565((c.ink[0] + c.bg[0]) / 2, (c.ink[1] + c.bg[1]) / 2,
-                          (c.ink[2] + c.bg[2]) / 2);
-  } else {
-    renderGradient();
-    ink    = TFT_WHITE;
-    inkDim = spr.color565(200, 200, 200);
-  }
+    ink   = spr.color565(c.ink[0], c.ink[1], c.ink[2]);
+    small = fieldContrast(c.bg, c.ink2) > fieldContrast(c.bg, c.ink)
+              ? spr.color565(c.ink2[0], c.ink2[1], c.ink2[2]) : ink;
+  } else renderGradient();
   uint32_t age = millis() - g_splashStartMs;
   uint8_t  in  = age >= 700 ? 255 : (uint8_t)(age * 255 / 700);
 
@@ -3118,11 +3059,18 @@ void drawSplashFrame(const char* status) {
       arc(a, lat, b, lat);
     }
   }
-  spr.drawSmoothCircle(gx, gy, r, ink, ink);            // crisp limb on top
+  // The limb on top, a pixel and a half wide. (The library's smooth circle can only
+  // blend into a color you name, and this one lies on grain or a gradient.)
+  uint16_t* fb = (uint16_t*)spr.getPointer();
+  const int lr = (ink >> 8) & 0xF8, lg = (ink >> 3) & 0xFC, lb = (ink << 3) & 0xF8;
+  for (int y = (int)(gy - r) - 2; y <= (int)(gy + r) + 2; y++)
+    for (int x = (int)(gx - r) - 2; x <= (int)(gx + r) + 2; x++) {
+      float off = fabsf(sqrtf((x - gx) * (x - gx) + (y - gy) * (y - gy)) - r);
+      if (off < 1.25f) inkOver(fb[y * SW + x], lr, lg, lb, (int)(255 * min(1.0f, 1.25f - off)));
+    }
 
-  drawTextAlpha("GLOBO", uiFontBig(), 116, in, ink);
-  if (status && status[0])
-    drawTextAlpha(status, uiFontLabel(), 150, (uint8_t)(in * 3 / 4), inkDim);
+  drawText("GLOBO", UI_BIG, SW / 2, 116, in, ink, 0);
+  drawBusy(status, UI_BODY, SW / 2, 146, in, small);
 
   // Screenshot support during splash (renderFrame's copy isn't running yet).
   if (g_shotRequest) {
@@ -3136,10 +3084,8 @@ void drawSplashFrame(const char* status) {
 
 void splashTick(const char* label) {
   updateBlobs(1.6f);
-  static const char* dots[4] = {"", ".", "..", "..."};
-  char buf[28];
-  snprintf(buf, sizeof(buf), "%s%s", label, dots[(millis() / 350) % 4]);
-  drawSplashFrame(buf);
+  drawSplashFrame(label);
+  stepBacklight();               // there's no UI task yet to fade it in
 }
 
 static bool tryConnect(const String& ssid, const String& psk, uint32_t timeoutMs) {
@@ -3148,15 +3094,12 @@ static bool tryConnect(const String& ssid, const String& psk, uint32_t timeoutMs
   uint32_t t0 = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - t0 < timeoutMs) {
     splashTick("connecting");
-    delay(120);
+    delay(10);
   }
   if (WiFi.status() == WL_CONNECTED) return true;
   WiFi.disconnect(false, false);
   return false;
 }
-
-// The captive setup page lives in setup_page.h (same pattern as web_page.h:
-// the .ino preprocessor mangles raw strings with inline JS).
 
 // Boot connect: try remembered networks strongest-first (scan-based — the
 // mesh lies to fast-reconnect). No blocking portal anymore: if nothing is
@@ -3177,6 +3120,12 @@ void ensureWiFi() {
     wipeSavedNetworks();
   }
 
+  // Why a network turned us away. "Wrong password" is worth telling apart from
+  // everything else: it's the one thing the person at the setup page can fix.
+  WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t info) {
+    wwReason = info.wifi_sta_disconnected.reason;
+  }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+
   // Try every remembered network, strongest-first based on a scan.
   WiFi.mode(WIFI_STA);
   // The default joins the FIRST access point that answers to the name, which in
@@ -3190,7 +3139,7 @@ void ensureWiFi() {
     // the 300ms default — roughly halves the scan, still finds every real AP.
     WiFi.scanNetworks(true, false, false, 150);
     int found;
-    while ((found = WiFi.scanComplete()) == WIFI_SCAN_RUNNING) { splashTick("searching"); delay(80); }
+    while ((found = WiFi.scanComplete()) == WIFI_SCAN_RUNNING) { splashTick("searching"); delay(10); }
     if (found < 0) found = 0;
     std::vector<std::pair<int32_t, int>> ranked;   // (rssi, index into saved)
     for (size_t i = 0; i < saved.size(); i++) {
@@ -3227,8 +3176,18 @@ void ensureWiFi() {
 // ── Runtime WiFi watcher (see the state block up top) ────
 // Serviced every loop() pass; all waiting is non-blocking so the UI, encoder
 // and web remote never notice a scan in flight.
-void wifiWatcherRetryNow() {           // the NETWORK card's click-to-search
+void wifiWatcherRetryNow() {           // the hub's click-to-search
   if (wwState == WW_WAIT) wwNextMs = millis();
+}
+
+// Three tasks look at this name, so it lives in a plain buffer behind a lock.
+static void joining(const String& ssid, bool picked) {
+  portENTER_CRITICAL(&scanMux);
+  strncpy(wwJoinName, ssid.c_str(), sizeof(wwJoinName) - 1);
+  portEXIT_CRITICAL(&scanMux);
+  wwJoinPicked = picked;
+  wwReason = 0;
+  wwJoin   = JOIN_BUSY;
 }
 
 // First successful link of the session may happen here rather than in setup():
@@ -3237,9 +3196,18 @@ void wifiWatcherRetryNow() {           // the NETWORK card's click-to-search
 static void onWifiRegained() {
   Serial.printf("[wifi] online: '%s' ip=%s rssi=%d\n", WiFi.SSID().c_str(),
                 WiFi.localIP().toString().c_str(), WiFi.RSSI());
-  stopWifiHub();                       // AP + captive DNS down, pure STA
+  // AP + captive DNS down, pure STA. Unless a phone is still on the setup page:
+  // it gets a moment to read that it worked, before its network disappears.
+  if (g_hubUp && WiFi.softAPgetStationNum() > 0) hubLeaveAtMs = millis() + 8000;
+  else stopWifiHub();
   wwState = WW_ONLINE;
-  wwLastResult[0] = '\0';
+  wwJoin  = JOIN_OK;
+  wwForcePending = false;
+  // Straight from the setup page: someone is holding this knob for the first time.
+  if (wwJoinPicked && !alarmArmed && !prefs.getBool("tips", false)) {
+    g_showTips = true;
+    g_tipsAtMs = millis();
+  }
   rememberNetwork(WiFi.SSID(), WiFi.psk());
   WiFi.setSleep(WIFI_PS_NONE);         // streaming hates modem-sleep (setup())
   if (!g_ntpUp) { configTzTime(TZ_INFO, NTP_SERVER); g_ntpUp = true; }
@@ -3268,12 +3236,14 @@ void serviceWifiWatcher() {
   uint32_t now = millis();
   if (WiFi.status() == WL_CONNECTED) {
     if (wwState != WW_ONLINE) onWifiRegained();
+    if (hubLeaveAtMs && now >= hubLeaveAtMs) { hubLeaveAtMs = 0; stopWifiHub(); }
     return;
   }
+  hubLeaveAtMs = 0;
   switch (wwState) {
     case WW_ONLINE:   // the link just dropped
       Serial.println("[wifi] connection lost — watcher armed");
-      snprintf(wwLastResult, sizeof(wwLastResult), "connection lost");
+      wwJoin = JOIN_NONE;
       wwState = WW_WAIT;
       wwNextMs = now + WW_DROP_GRACE_MS;
       break;
@@ -3283,7 +3253,11 @@ void serviceWifiWatcher() {
       // accepts; a paused hotspot fails and falls back into the cycle).
       if (wwForcePending) {
         wwForcePending = false;
+        // One we know by heart, picked without retyping its password?
+        if (!wwForcePsk.length())
+          for (auto& c : loadSavedNetworks()) if (c.ssid == wwForceSsid) wwForcePsk = c.psk;
         Serial.printf("[wifi] watcher: joining '%s' (from setup page)\n", wwForceSsid.c_str());
+        joining(wwForceSsid, true);
         WiFi.begin(wwForceSsid.c_str(), wwForcePsk.c_str());
         wwSsid   = wwForceSsid;
         wwJoinT0 = now;
@@ -3294,7 +3268,11 @@ void serviceWifiWatcher() {
       // While a phone sits on the setup AP the radio belongs to the portal —
       // a scan would hiccup it. The hunt resumes the moment it lets go, which
       // is exactly when a just-configured hotspot comes back on air.
-      if (g_hubUp && WiFi.softAPgetStationNum() > 0) { wwNextMs = now + 3000; break; }
+      // Except when the page has nothing to show yet, or asks for a fresh look.
+      if (g_hubUp && WiFi.softAPgetStationNum() > 0 && g_scanHitCount > 0 && !g_scanAsked) {
+        wwNextMs = now + 1000; break;
+      }
+      g_scanAsked = false;
       // With the hub up we scan even with nothing saved — the setup page's
       // network list feeds from these results.
       if (g_savedNetCount <= 0 && !g_hubUp) { wwNextMs = now + WW_SCAN_EVERY_MS; break; }
@@ -3329,6 +3307,7 @@ void serviceWifiWatcher() {
           tmp[keep].ssid[32] = '\0';
           tmp[keep].rssi  = (int8_t)constrain(WiFi.RSSI(j), -127, 0);
           tmp[keep].known = false;
+          tmp[keep].open  = WiFi.encryptionType(j) == WIFI_AUTH_OPEN;
           for (auto& c : saved)
             if (c.ssid == s) { tmp[keep].known = true; break; }
           keep++;
@@ -3349,27 +3328,48 @@ void serviceWifiWatcher() {
       if (bestSsid.length()) {
         Serial.printf("[wifi] watcher: '%s' in range (%ddBm) — joining\n",
                       bestSsid.c_str(), (int)bestRssi);
+        if (!wwForcePending) joining(bestSsid, false);
         WiFi.begin(bestSsid.c_str(), bestPsk.c_str());
         wwSsid   = bestSsid;
         wwJoinT0 = now;
         wwState  = WW_JOINING;
       } else {
-        snprintf(wwLastResult, sizeof(wwLastResult), "no known network nearby");
         wwState  = WW_WAIT;
         wwNextMs = now + WW_SCAN_EVERY_MS;
       }
       break;
     }
-    case WW_JOINING:
-      if (now - wwJoinT0 < WW_JOIN_TIMEOUT_MS) break;
-      Serial.printf("[wifi] watcher: joining '%s' timed out\n", wwSsid.c_str());
-      snprintf(wwLastResult, sizeof(wwLastResult), "couldn't join %s", wwSsid.c_str());
+    case WW_JOINING: {
+      // Someone at the setup page beats whatever we were trying by ourselves.
+      if (wwForcePending) {
+        WiFi.disconnect(false, false);
+        wwState = WW_WAIT;
+        break;
+      }
+      // A refused handshake won't get better by waiting out the clock. (Give it a
+      // few seconds, though: a sleepy router can fumble the first one.)
+      bool refused = wwReason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT ||
+                     wwReason == WIFI_REASON_HANDSHAKE_TIMEOUT ||
+                     wwReason == WIFI_REASON_AUTH_FAIL || wwReason == WIFI_REASON_MIC_FAILURE;
+      if (now - wwJoinT0 < (refused ? 5000 : WW_JOIN_TIMEOUT_MS)) break;
+      Serial.printf("[wifi] watcher: joining '%s' failed (reason %d)\n", wwSsid.c_str(), (int)wwReason);
+      wwJoin = refused ? JOIN_PASSWORD
+             : wwReason == WIFI_REASON_NO_AP_FOUND ? JOIN_MISSING : JOIN_FAILED;
+      // Keep what was typed: a hotspot that's asleep or out of range right now is
+      // joined when it shows up. Only a refused password must not take the place
+      // of one that worked before.
+      if (wwJoinPicked) {
+        bool had = false;
+        for (auto& c : loadSavedNetworks()) had |= c.ssid == wwForceSsid;
+        if (!refused || !had) rememberNetwork(wwForceSsid, wwForcePsk);
+      }
       WiFi.disconnect(false, false);
       wwState  = WW_WAIT;
       // Retry sooner than a full period — hotspots often accept on the second
       // knock (the first one only woke them up).
       wwNextMs = now + WW_SCAN_EVERY_MS / 2;
       break;
+    }
   }
 }
 
@@ -3406,7 +3406,6 @@ void stopWifiHub() {
 // are reused directly. Anything that changes state also wakes the screen, so
 // the device visibly reacts when you drive it from the phone.
 #include "web_page.h"
-#include "setup_page.h"
 
 // Minimal JSON string escape: quotes, backslashes, control chars.
 String jsonEscape(const char* s) {
@@ -3455,6 +3454,7 @@ void handleApiStatus() {
   String j; j.reserve(512);
   j += "{\"ok\":true,\"playing\":"; j += soundOn() ? "true" : "false";
   j += ",\"loading\":"; j += g_loading ? "true" : "false";
+  j += ",\"stopped\":"; j += resting() || volumeLevel == 0 ? "true" : "false";
   j += ",\"station\":{\"i\":"; j += currentStation;
   j += ",\"name\":\""; j += jsonEscape(st.name);
   j += "\",\"country\":\""; j += jsonEscape(st.country);
@@ -3481,6 +3481,9 @@ void handleApiStatus() {
   j += ",\"alarm\":{\"h\":"; j += alarmHour;
   j += ",\"m\":"; j += alarmMinute;
   j += ",\"armed\":"; j += alarmArmed ? "true" : "false";
+  j += ",\"vol\":"; j += alarmWakeVol;
+  long until = alarmArmed ? secondsUntilAlarm() : -1;      // -1: off, or no clock yet
+  j += ",\"inMin\":"; j += until < 0 ? -1L : (until + 59) / 60;
   j += "},\"sleep\":{\"active\":"; j += sleepAtMs ? "true" : "false";
   j += ",\"remainMin\":"; j += sleepRemain;
   j += "},\"battery\":{\"pct\":"; j += g_batPct;
@@ -3527,8 +3530,30 @@ void handleApiVolume() {
   if (!server.hasArg("v")) { webSendJson("{\"ok\":false}"); return; }
   int v = constrain(server.arg("v").toInt(), 0L, 21L);
   wakeScreen();
-  changeVolume(v - volumeLevel);   // reuses stop-at-0/restart, tone, overlay, save
+  if (alarmArmed) {                // nothing's playing: this is how loud it wakes you
+    changeWakeVolume(v - alarmWakeVol);
+    webSendJson(String("{\"ok\":true,\"wakeVolume\":") + alarmWakeVol + "}");
+    return;
+  }
+  int from = alarmFading ? alarmLevelNow() : volumeLevel;
+  changeVolume(v - from);          // reuses stop-at-0/restart, tone, overlay, save
   webSendJson(String("{\"ok\":true,\"volume\":") + volumeLevel + "}");
+}
+
+// Pause and play, from the phone. Stopping is what the sleep timer does; playing
+// goes on with the same station.
+void handleApiPlay() {
+  if (alarmArmed) { webSendJson("{\"ok\":false,\"reason\":\"alarm armed\"}"); return; }
+  wakeScreen();
+  if (server.arg("on").toInt() == 0) {
+    sleepAtMs = 0;
+    sleepFading = alarmFading = false;
+    requestStop();
+  } else {
+    if (volumeLevel == 0) changeVolume(8);     // from muted: something you can hear
+    else if (resting())   resumeListening();
+  }
+  webSendJson("{\"ok\":true}");
 }
 
 void handleApiStation() {
@@ -3546,13 +3571,11 @@ void handleApiStation() {
   webSendJson(String("{\"ok\":true,\"station\":") + currentStation + "}");
 }
 
-
 void handleApiAlarm() {
   wakeScreen();
   if (server.hasArg("h")) alarmHour   = constrain((int)server.arg("h").toInt(), 0, 23);
   if (server.hasArg("m")) alarmMinute = constrain((int)server.arg("m").toInt(), 0, 59);
-  prefs.putInt("alarmH", alarmHour);
-  prefs.putInt("alarmM", alarmMinute);
+  saveAlarm();
   lastAlarmChange = millis();
   if (server.hasArg("armed")) {
     bool want = server.arg("armed").toInt() != 0;
@@ -3591,34 +3614,44 @@ void webTask(void*) {
   }
 }
 
+// The pages live in flash gzipped, a third of the size. The browser asks "still
+// this one?" with the tag it was given, and mostly the answer is a bare yes.
+void sendPage(const uint8_t* body, size_t len, const char* type, const char* tag) {
+  server.sendHeader("ETag", tag);
+  server.sendHeader("Cache-Control", "no-cache");
+  server.sendHeader("Connection", "close");
+  if (server.header("If-None-Match") == tag) server.send(304);
+  else {
+    if (body[0] == 0x1F) server.sendHeader("Content-Encoding", "gzip");
+    server.send_P(200, type, (PGM_P)body, len);
+  }
+  server.client().stop();
+}
+
 void webSetup() {
   // While the hub is up "/" IS the setup page — a phone that joins the AP and
   // browses anywhere should land on WiFi setup, not on a remote that can't
   // control anything yet.
-  server.on("/", []() {
-    server.sendHeader("Cache-Control", "no-cache");
-    server.sendHeader("Connection", "close");
-    server.send_P(200, "text/html", g_hubUp ? SETUP_HTML : INDEX_HTML);
-    server.client().stop();
-  });
-  server.on("/setup", []() {
-    server.sendHeader("Cache-Control", "no-cache");
-    server.sendHeader("Connection", "close");
-    server.send_P(200, "text/html", SETUP_HTML);
-    server.client().stop();
-  });
+  static const char* wanted[] = {"If-None-Match"};
+  server.collectHeaders(wanted, 1);
+  server.on("/",         []() { g_hubUp ? sendPage(SETUP_GZ, sizeof(SETUP_GZ), "text/html", SETUP_TAG)
+                                        : sendPage(INDEX_GZ, sizeof(INDEX_GZ), "text/html", INDEX_TAG); });
+  server.on("/setup",    []() { sendPage(SETUP_GZ, sizeof(SETUP_GZ), "text/html", SETUP_TAG); });
+  server.on("/icon.png", []() { sendPage(ICON_PNG, sizeof(ICON_PNG), "image/png", ICON_TAG); });
   server.on("/api/scan", []() {
     ScanHit hits[15];
     portENTER_CRITICAL(&scanMux);
     int n = g_scanHitCount;
     memcpy(hits, (const void*)g_scanHits, sizeof(hits));
     portEXIT_CRITICAL(&scanMux);
+    if (server.hasArg("again")) { g_scanAsked = true; wifiWatcherRetryNow(); }
     String j = "{\"ok\":true,\"hits\":[";
     for (int i = 0; i < n; i++) {
       if (i) j += ',';
       j += "{\"ssid\":\""; j += jsonEscape(hits[i].ssid);
       j += "\",\"rssi\":"; j += (int)hits[i].rssi;
-      j += ",\"known\":"; j += hits[i].known ? "true" : "false"; j += "}";
+      j += ",\"known\":"; j += hits[i].known ? "true" : "false";
+      j += ",\"open\":";  j += hits[i].open  ? "true" : "false"; j += "}";
     }
     j += "]}";
     webSendJson(j);
@@ -3627,16 +3660,29 @@ void webSetup() {
     String s = server.arg("s"), p = server.arg("p");
     if (!s.length()) { webSendJson("{\"ok\":false}"); return; }
     Serial.printf("[wifi] setup page: creds for '%s'\n", s.c_str());
-    rememberNetwork(s, p);
-    wwForceSsid = s;                   // watcher joins it on its next pass
+    // Already online (globo.local/setup): one for later, joined when it's needed.
+    if (WiFi.status() == WL_CONNECTED) {
+      rememberNetwork(s, p);
+      webSendJson("{\"ok\":true,\"saved\":true}");
+      return;
+    }
+    // The watcher joins it on its next pass; it's remembered once it has worked.
+    wwForceSsid = s;
     wwForcePsk  = p;
+    wwJoin = JOIN_BUSY;
     wwForcePending = true;
     webSendJson("{\"ok\":true}");
+  });
+  // How's it going? The setup page asks until there's a verdict.
+  server.on("/api/join", []() {
+    static const char* const WORD[] = {"none", "busy", "ok", "password", "missing", "failed"};
+    webSendJson(String("{\"ok\":true,\"state\":\"") + WORD[wwJoin] + "\"}");
   });
   server.on("/api/status",   handleApiStatus);
   server.on("/api/stations", handleApiStations);
   server.on("/api/volume",   handleApiVolume);
   server.on("/api/station",  handleApiStation);
+  server.on("/api/play",     handleApiPlay);
   // Soundscape layer: set the bed directly (0 = none). radio=0|1 turns the
   // radio itself off/on — off plays the bed solo.
   server.on("/api/bed",      []() {
@@ -3801,7 +3847,7 @@ void webSetup() {
       g_splashPreview = m == 98;      // 98 = boot splash preview
       if (!g_splashPreview) {
         menuIdx = 0;
-        wifiResetYes = false;
+        powerOffYes = wifiResetYes = false;
         browseCol = 0;
         browseRadio = radioOff ? 0 : currentStation + 1;
         browseBed = mixAutoSel;
@@ -3853,7 +3899,6 @@ void setup() {
 #if ARDUINO_USB_CDC_ON_BOOT
   Serial.setTxTimeoutMs(0);   // don't block if no host is reading the CDC
 #endif
-  delay(1500);                // give USB CDC time to enumerate
   Serial.printf("\n[boot] GLOBO starting... (reset reason %d)\n", (int)esp_reset_reason());
   Serial.printf("[boot] PSRAM: %u free, heap: %u free\n",
                 (unsigned)ESP.getFreePsram(), (unsigned)ESP.getFreeHeap());
@@ -3878,19 +3923,19 @@ void setup() {
   attachInterrupt(digitalPinToInterrupt(PIN_ENC_A), encISR, CHANGE);
   attachInterrupt(digitalPinToInterrupt(PIN_ENC_B), encISR, CHANGE);
 
-  tft.init();
-  tft.setRotation(1);   // landscape 320x170
-  tft.fillScreen(TFT_BLACK);
-
   // Backlight PWM MUST be set up after tft.init() — TFT_eSPI's init does its
   // own pinMode+digitalWrite on TFT_BL which would clobber the LEDC channel.
   // Explicit ledcAttach/ledcWrite (not analogWrite) so the channel is
-  // definitely bound to the pin; full brightness immediately because
-  // ensureWiFi() can block for many seconds before the UI task starts.
+  // definitely bound to the pin. It starts dark and the splash fades it in.
+  // Or not at all: five minutes before the alarm is no time to light the room.
+  tft.init();
   ledcAttach(PIN_BACKLIGHT, 2000, 8);
-  ledcWrite(PIN_BACKLIGHT, BACKLIGHT_BRIGHT);
-  g_blCurrent = BACKLIGHT_BRIGHT;
-  g_blTarget  = BACKLIGHT_BRIGHT;
+  ledcWrite(PIN_BACKLIGHT, 0);
+  tft.setRotation(1);   // landscape 320x170
+  tft.fillScreen(TFT_BLACK);
+  screenAwake = !alarmPending;
+  g_blCurrent = 0;
+  g_blTarget  = screenAwake ? BACKLIGHT_BRIGHT : BACKLIGHT_OFF;
   g_blLastMs  = millis();
   lastActivityMs = millis();
 
@@ -3903,11 +3948,21 @@ void setup() {
   alarmHour   = prefs.getInt("alarmH", 8);
   alarmMinute = prefs.getInt("alarmM", 0);
   alarmArmed  = prefs.getBool("armed", false);
+  wakeVolSet   = prefs.isKey("wakeVol");
+  alarmWakeVol = wakeVolSet ? constrain(prefs.getInt("wakeVol", 12), WAKE_VOL_MIN, 21) : wakeVolFromRadio();
   loudnessComp = prefs.getBool("loud", true);
   rollMixCombo();   // first radio×soundscape combo of the day
   agcOn        = prefs.getBool("agc", true);
   Serial.printf("[prefs] vol=%d/21 alarm=%02d:%02d %s\n",
                 volumeLevel, alarmHour, alarmMinute, alarmArmed ? "armed" : "off");
+
+  randomSeed(esp_random());
+  initBlobs(0);
+
+  // Animated branded splash — a brief intro, then kept alive inside ensureWiFi()
+  // so a slow WiFi connect never looks like a frozen "GLOBO". First thing after
+  // the panel: a new board formats its storage next, and that takes a while.
+  for (uint32_t s0 = millis(); millis() - s0 < 700; ) { splashTick("starting"); delay(10); }
 
   // Ambience mixer ring buffer (see audio_process_raw_samples).
   ambRing = (int16_t*)heap_caps_malloc(AMB_RING * sizeof(int16_t), MALLOC_CAP_SPIRAM);
@@ -3923,13 +3978,6 @@ void setup() {
   analogReadResolution(12);
   for (int i = 0; i < 5; i++) updateBattery();   // burn off EMA warm-up
   Serial.printf("[bat] vbat=%.0fmV pct=%d\n", g_batMvEma, g_batPct);
-
-  randomSeed(esp_random());
-  initBlobs(0);
-
-  // Animated branded splash — a brief intro, then kept alive inside ensureWiFi()
-  // so a slow WiFi connect never looks like a frozen "GLOBO".
-  for (uint32_t s0 = millis(); millis() - s0 < 700; ) { splashTick("starting"); delay(60); }
 
   ensureWiFi();
 
@@ -3988,6 +4036,7 @@ void setup() {
     Serial.println("[boot] offline — hub up, watcher searching");
   } else {
     g_loading = false;   // muted at boot → stay stopped until turned up
+    g_streamWanted = false;
     Serial.println("[boot] volume 0 — radio stopped until turned up");
   }
   Serial.printf("[shuffle] boot station %d/%d %s\n",
@@ -4062,6 +4111,8 @@ void loop() {
     }
   }
 
+  if (g_showTips && now - g_tipsAtMs > 20000) g_showTips = false;   // nobody there: next boot
+
   // No auto-return timeout: menu/demo/info screens are left only by a button
   // (short press = back/select, 3s hold = exit). The screen may still black out.
 
@@ -4077,8 +4128,7 @@ void loop() {
 
   if (alarmSaveAtMs && now >= alarmSaveAtMs) {
     alarmSaveAtMs = 0;
-    prefs.putInt("alarmH", alarmHour);
-    prefs.putInt("alarmM", alarmMinute);
+    saveAlarm();
   }
 
   if (now - lastSecond >= 1000) {
@@ -4132,11 +4182,11 @@ void loop() {
       telem.endPacket();
     }
     uint32_t fc = g_frameCount ? g_frameCount : 1;
-    Serial.printf("[ui] fps=%.1f avgRender=%ums (grad=%u text=%u push=%u) namePx=%d cityPx=%d awake=%d bl=%d mode=%d encIsr=%u loading=%d\n",
+    Serial.printf("[ui] fps=%.1f avgRender=%ums (grad=%u text=%u push=%u) awake=%d bl=%d mode=%d encIsr=%u loading=%d\n",
                   g_frameCount / 3.0f,
                   g_frameCount ? (unsigned)(g_renderMsAcc / g_frameCount) : 0,
                   (unsigned)(g_gradMs / fc), (unsigned)(g_textMs / fc),
-                  (unsigned)(g_pushMs / fc), g_namePx, g_cityPx,
+                  (unsigned)(g_pushMs / fc),
                   (int)screenAwake, g_blCurrent, (int)uiMode,
                   (unsigned)encIsrCount, (int)g_loading);
     g_frameCount = 0;

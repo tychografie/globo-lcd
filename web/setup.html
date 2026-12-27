@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#2350ff">
+<title>Globo</title>
+<style>
+{{shared.css}}
+.hero{padding:20px}
+#title{height:84px;margin:22px 0 18px}
+.item+.item{margin-top:2px}
+.item.sel{background:var(--ink);color:#fff;border-radius:14px 14px 0 0}
+.item.sel b{color:#fff}
+.grow{flex:1;min-width:0}
+.sig{display:flex;align-items:flex-end;gap:3px;height:16px;flex:none}
+.sig i{width:4px;border-radius:1px;background:currentColor;opacity:.3}
+.sig i:nth-child(1){height:5px}.sig i:nth-child(2){height:10px}.sig i:nth-child(3){height:16px}
+.sig i.on{opacity:1}
+.lock{width:20px!important;height:20px!important}
+form{display:flex;flex-direction:column;gap:10px;padding:6px 10px 12px;background:var(--ink);color:#fff;border-radius:0 0 14px 14px;margin-bottom:4px}
+.field{display:flex;align-items:center;border:2px solid #777;border-radius:12px;min-height:52px}
+.field input{flex:1;min-width:0;height:48px;padding:0 14px;font-size:18px;color:#fff}
+.field input::placeholder{color:#fff;opacity:.65}
+.field:focus-within{border-color:#fff}
+.field input:focus-visible{outline:none}
+.field button{padding:0 14px;height:48px;font-weight:900;color:#fff}
+form .fill{background:#fff;color:var(--ink)}
+.err{font-weight:900;color:#fff}
+.busy i{display:inline-block;width:5px;height:5px;border-radius:50%;background:currentColor;margin-left:4px;animation:wave 1.3s ease-in-out infinite}
+.busy i:nth-child(2){animation-delay:.18s}.busy i:nth-child(3){animation-delay:.36s}
+@keyframes wave{50%{opacity:.2}}
+.plain{min-height:44px;font-weight:900;color:var(--txt);text-decoration:underline;text-underline-offset:4px;text-align:left}
+.big{font-size:21px;font-weight:900;line-height:1.25;color:var(--ink);margin-bottom:6px;overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<div class="grain"></div>
+<main>
+  <section class="card hero">
+    <div class="wordmark"><canvas id="globe"></canvas>GLOBO</div>
+    <h1 class="display" id="title"><span>WiFi</span></h1>
+    <p class="note" id="lead">Which network should Globo live on?</p>
+  </section>
+
+  <section class="card" id="pick">
+    <h2>Networks</h2>
+    <div class="list" id="list"></div>
+    <p class="note busy" id="looking" style="margin-top:12px">Looking around<i></i><i></i><i></i></p>
+    <button class="plain" id="again" style="margin-top:10px" hidden>Look again</button>
+  </section>
+
+  <section class="card" id="tip">
+    <h2>Using a phone’s hotspot?</h2>
+    <p class="note" style="margin-top:6px">Keep the hotspot screen open until Globo is in. On an iPhone, turn on Maximize Compatibility: Globo needs 2.4&nbsp;GHz.</p>
+  </section>
+
+  <section class="card" id="result" aria-live="polite" hidden>
+    <div class="big" id="head"></div>
+    <p class="note" id="body"></p>
+    <button class="plain" id="back" style="margin-top:12px" hidden>Choose another network</button>
+  </section>
+</main>
+
+<script>
+{{shared.js}}
+(function(){
+var LOCK="M5 11h14a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2ZM7 11V7a5 5 0 0 1 10 0v4";
+var nets=[],open=null,error="",asked=0;
+function el(tag,cls,text){var e=document.createElement(tag);if(cls)e.className=cls;if(text)e.textContent=text;return e}
+
+function row(n){
+  var b=el("button","item"+(open===n.ssid?" sel":"")),t=el("span","grow");
+  t.append(el("b","",n.other?"Another network…":n.ssid));
+  if(n.known)t.append(el("small","","Saved"));
+  b.append(t);
+  if(!n.other){
+    if(!n.open){
+      var l=document.createElementNS("http://www.w3.org/2000/svg","svg"),p=document.createElementNS("http://www.w3.org/2000/svg","path");
+      l.setAttribute("class","i lock");l.setAttribute("viewBox","0 0 24 24");p.setAttribute("d",LOCK);l.append(p);b.append(l);
+    }
+    var s=el("span","sig");
+    for(var i=0;i<3;i++)s.append(el("i",i<(n.rssi>-62?3:n.rssi>-75?2:1)?"on":""));
+    b.append(s);
+    b.setAttribute("aria-label",n.ssid+(n.open?", open":", password needed")+(n.known?", saved":""));
+  }
+  b.setAttribute("aria-expanded",open===n.ssid);
+  b.onclick=function(){open=open===n.ssid?null:n.ssid;error="";paint(true)};
+  return b;
+}
+function form(n){
+  var f=el("form"),name,pass;
+  function field(type,hint){
+    var w=el("div","field"),i=el("input");
+    i.type=type;i.placeholder=hint;i.setAttribute("aria-label",hint);
+    i.autocapitalize="none";i.autocomplete="off";i.spellcheck=false;i.setAttribute("autocorrect","off");
+    w.append(i);f.append(w);return i;
+  }
+  if(error)f.append(el("div","err",error));
+  if(n.other)name=field("text","Name of the network");
+  if(!n.open){
+    pass=field("password",n.known?"Password (saved)":"Password");
+    var eye=el("button","","Show");eye.type="button";
+    eye.onclick=function(){var hid=pass.type==="password";pass.type=hid?"text":"password";eye.textContent=hid?"Hide":"Show";pass.focus()};
+    pass.parentNode.append(eye);
+  }
+  var go=el("button","fill","Join");go.type="submit";f.append(go);
+  f.onsubmit=function(e){
+    e.preventDefault();
+    var ssid=n.other?name.value.trim():n.ssid;
+    if(!ssid){name.focus();return}
+    if(!n.open&&!n.known&&!n.other&&pass.value.length<8){
+      error="A WiFi password has at least 8 characters.";
+      var typed=pass.value;paint(true);var again=$("form input[type=password]");if(again)again.value=typed;return;
+    }
+    join(n.other?null:n.ssid,ssid,pass?pass.value:"");
+  };
+  return f;
+}
+function paint(focus){
+  var L=$("#list"),all=nets.concat([{ssid:"\n",other:true}]);
+  L.textContent="";
+  all.forEach(function(n){
+    L.append(row(n));
+    if(open===n.ssid){var f=form(n);L.append(f);if(focus){var i=f.querySelector("input");if(i)i.focus()}}
+  });
+}
+function look(again){
+  fetch("/api/scan"+(again?"?again=1":""),{cache:"no-store"}).then(function(r){return r.json()}).then(function(d){
+    var hits=d.hits.sort(function(a,b){return b.known-a.known||b.rssi-a.rssi});
+    if(hits.length)$("#looking").hidden=true,$("#again").hidden=false;
+    /* Never move the list under somebody's finger, or while they're typing. */
+    if(open===null&&JSON.stringify(hits)!==JSON.stringify(nets)){nets=hits;paint()}
+  }).catch(function(){});
+}
+$("#again").onclick=function(){
+  this.hidden=true;$("#looking").hidden=false;look(true);
+  setTimeout(function(){$("#looking").hidden=true;$("#again").hidden=false;look()},6000);
+};
+
+/* ----- joining, and an honest answer ----- */
+function show(head,body,busy,back){
+  $("#pick").hidden=$("#tip").hidden=true;$("#result").hidden=false;$("#lead").hidden=true;
+  $("#head").textContent=head;$("#head").className="big"+(busy?" busy":"");
+  if(busy)for(var i=0;i<3;i++)$("#head").append(el("i"));
+  $("#body").textContent=body;$("#back").hidden=!back;
+  globe.speed=busy?5:1;
+}
+function choose(){
+  $("#pick").hidden=$("#tip").hidden=$("#lead").hidden=false;$("#result").hidden=true;globe.speed=1;paint(true);
+}
+$("#back").onclick=function(){open=null;error="";choose()};
+function join(key,ssid,pass){
+  var lost=0,me=++asked;
+  show("Joining "+ssid,"This takes a few seconds.",true);
+  scrollTo(0,0);
+  fetch("/api/wifisave?s="+encodeURIComponent(ssid)+"&p="+encodeURIComponent(pass)).then(function(r){return r.json()}).then(function(r){
+    if(r.saved)show("Saved","Globo joins "+ssid+" whenever it’s the one around.",false,true);
+    else setTimeout(ask,1000);
+  }).catch(function(){error="Globo didn’t catch that. Try again.";open=key||"\n";choose()});
+  function ask(){
+    if(me!==asked)return;
+    fetch("/api/join",{cache:"no-store"}).then(function(r){return r.json()}).then(function(r){
+      lost=0;
+      if(r.state==="ok")show("Globo is online","Put your phone back on "+ssid+" too, then open globo.local for the remote control.");
+      else if(r.state==="password"){error="That password didn’t work.";open=key||"\n";choose()}
+      else if(r.state==="missing")show("Can’t find "+ssid,"Globo keeps looking and joins as soon as it shows up. If it’s a hotspot, open its settings screen now.",false,true);
+      else if(r.state==="failed")show(ssid+" didn’t answer","Globo keeps trying. Moving it closer to the router can help.",false,true);
+      else setTimeout(ask,1000);
+    }).catch(function(){
+      /* The phone fell off Globo's own network: that happens when it changes channel. */
+      if(++lost<6){setTimeout(ask,1500);return}
+      show("Have a look at Globo","Your phone left the Globo-Setup network. If music plays, it worked: open globo.local on "+ssid+". If not, scan the code again.",false,true);
+    });
+  }
+}
+paint();look();
+setInterval(function(){if($("#result").hidden&&!document.hidden)look()},3000);
+})();
+</script>
+</body>
+</html>
