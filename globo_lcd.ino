@@ -58,6 +58,7 @@ using fs::FS;          // TFT_eSPI defines FS_NO_GLOBALS on S3, undo it
 #include <atomic>
 #include "audio_internals.h"  // library internals the stream cushion needs
 #include "radio_cushion.h"    // when the radio waits for its buffer
+#include "i2s_clock.h"        // a new station without a hiccup in the bed
 #include <esp_sleep.h>
 #include <esp_wifi.h>
 #include "driver/rtc_io.h"
@@ -352,10 +353,9 @@ volatile int mixAutoSel = 0;              // the bed rolled for this station (0 
 // the bus. 0.55 is still clearly foreground and leaves power headroom.
 #define BED_SOLO_LEVEL 0.55f              // bed level when the radio is off
 
-// Radio-off = pure soundscape: a 20KB silent MP3 loops from FFat as a carrier
-// so the audio pipeline (and our mixer hook) keeps running.
+// Radio-off = pure soundscape: no stream, no decoder, just the bed task.
 bool          radioOff = false;
-volatile bool g_carrierRequest = false;   // audio task: play /silence.mp3
+volatile bool g_placeRequest = false;     // audio task: stop the radio, the place stays
 // While a bed is rolled, the radio fades in AFTER the place establishes
 // itself: the place alone first, then a 2.5s ease-in (Tycho's choreography).
 // The stream isn't muted meanwhile but held back, so those seconds end up in
@@ -367,9 +367,10 @@ volatile uint32_t g_radioGateMs = 0;      // when the fade-in starts (0 = open)
 
 #define AMB_RING 16384                    // 1s of 16kHz PCM, power of two
 static int16_t* ambRing = nullptr;        // PSRAM
-// Total-sample counters (mask to ring). One writer each: the pump task owns
-// ambWr and ambSkip, the decoder task owns ambRd. A bed switch doesn't reset
-// them, it asks the reader to skip to where the new bed begins.
+// Total-sample counters (mask to ring). One writer each: the bed task owns
+// ambWr and ambSkip; ambRd belongs to whoever is mixing (see outMux). A bed
+// switch doesn't reset them, it asks the reader to skip to where the new bed
+// begins.
 static std::atomic<uint32_t> ambWr{0}, ambRd{0}, ambSkip{0};
 static volatile bool ambReady = false;    // a readable bed file is open
 static File     ambFile;
@@ -382,13 +383,23 @@ static int      imaIdx  = 0;
 // decoder task empties it; RadioCushion decides when the decoder has to wait.
 extern "C" { extern volatile uint32_t g_tcpStreamWnd; }   // tcp_window.c
 static RadioCushion cushion;
-static int32_t*   holdStash = nullptr;    // PSRAM: the radio frame that waits
-#define HOLD_MAX_FRAMES 4608              // the library's output buffer size
 static volatile bool     g_holding      = false;  // decoder parked, bed plays on
-static volatile bool     g_srcRadio     = false;  // decoding a station, not the carrier
 static volatile bool     g_streamWanted = true;   // false after a deliberate stop (sleep timer...)
 static volatile uint32_t g_lastFrameMs  = 0;      // last decoded frame (0 = none yet)
 static uint32_t          g_recoveries   = 0;      // reconnects by checkStream(), since boot
+
+// The speaker has two players: the decoder task (radio + bed, while a station
+// is sounding) and the bed task (the bed alone, whenever it isn't). Whoever
+// holds outMux is mixing. g_placeOn is the master switch: on from the first
+// station or soundscape, off after a deliberate stop.
+static SemaphoreHandle_t outMux         = nullptr;
+static volatile bool     g_placeOn      = false;
+static volatile bool     g_bedAlone     = false;  // the bed task has the speaker
+static volatile uint32_t g_lastOutMs    = 0;      // the decoder last fed the speaker
+static TaskHandle_t      bedTaskHandle  = nullptr;
+static volatile bool     g_reclocking   = false;  // the I2S is changing sample rate
+enum : uint8_t { EXIT_NONE, EXIT_FADE, EXIT_GONE };
+static volatile uint8_t  g_radioExit    = EXIT_NONE;   // the current radio is leaving
 
 // AGC: normalize very different station levels. Slow envelope → slow gain.
 static float agcEnv = 0.0f, agcGain = 1.0f;
@@ -1722,7 +1733,7 @@ void updateBattery() {
     // while the radio is playing means something is propping it up, and the
     // only candidate is the charger.
     if      (d >=   8.0f)                     g_batCharging = true;
-    else if (d >   -3.0f && audio.isRunning()) g_batCharging = true;
+    else if (d >   -3.0f && soundOn())         g_batCharging = true;
     else if (d <= -15.0f)                     g_batCharging = false;
     trendRef = g_batMvEma;
     trendMs  = nowMs;
@@ -1845,13 +1856,14 @@ void requestStation(int idx) {
   // like walking towards it.
   g_radioGateMs = mixAutoSel > 0 ? millis() + 4000 : 0;
   connectStartMs = millis();
+  g_placeRequest = false;    // last one wins
+  g_stopRequest  = false;
   g_connectRequest = true;   // the audio task does the actual connect
   Serial.printf("[station] -> %d/%d %s (%s, %s)\n", idx + 1, STATION_COUNT,
                 STATIONS[idx].name, STATIONS[idx].country, STATIONS[idx].city);
 }
 
-// Radio off: the soundscape becomes the whole show. The silent carrier keeps
-// the pipeline alive; the bed plays at solo level through the same mixer.
+// Radio off: the soundscape becomes the whole show, at solo level.
 void requestRadioOff() {
   radioOff = true;
   shuffleGradient();                  // still a fresh identity
@@ -1862,19 +1874,68 @@ void requestRadioOff() {
   g_agcReset = true;
   g_radioGateMs = 0;
   connectStartMs = millis();
-  g_carrierRequest = true;            // the audio task opens /silence.mp3
+  g_connectRequest = false;           // last one wins
+  g_stopRequest    = false;
+  g_placeRequest = true;              // the audio task stops the radio
   Serial.printf("[radio] off — soundscape %s\n",
                 mixAutoSel > 0 ? MIXES[mixAutoSel - 1].name : "none");
 }
 
+// Silence: no radio, no place, and nobody revives them by themselves.
+void requestStop() {
+  g_connectRequest = false;           // last one wins
+  g_placeRequest   = false;
+  g_streamWanted = false;
+  g_loading = false;                  // or it'd be called a failed start, and hop
+  g_stopRequest = true;               // the audio task does the rest
+}
+
+// ── The bench ────────────────────────────────────────────
+// A station that didn't work sits out for half an hour, so a shuffle (or the
+// alarm!) doesn't walk into the same dead server twice. Whether it was really
+// the station only shows once ANOTHER one works: with the internet down they
+// all fail, and nobody gets the blame. RAM only, and only for our own picks:
+// asked for by name, a station always gets its chance.
+#define BENCH_MS 1800000UL
+static uint32_t stFailedMs[STATION_COUNT];    // failed at (0 = fine), no verdict yet
+static uint32_t stBenchedMs[STATION_COUNT];   // sits out since (0 = plays)
+
+static void stationFailed(int i) { stFailedMs[i] = millis() | 1; }
+
+static void stationWorks(int i) {
+  uint32_t now = millis();
+  for (int k = 0; k < STATION_COUNT; k++) {
+    if (k == i || !stFailedMs[k]) continue;
+    if (now - stFailedMs[k] < 180000) stBenchedMs[k] = now | 1;
+    stFailedMs[k] = 0;
+  }
+  stFailedMs[i] = stBenchedMs[i] = 0;
+}
+
+static bool sitsOut(int i) {
+  if (stBenchedMs[i] && millis() - stBenchedMs[i] > BENCH_MS) stBenchedMs[i] = 0;
+  return stBenchedMs[i] || stFailedMs[i];
+}
+
+// Another station than this one: the next in the list, or any.
+int pickStation(bool shuffle) {
+  int fit[STATION_COUNT], n = 0;
+  for (int k = 1; k < STATION_COUNT; k++) {
+    int i = (currentStation + k) % STATION_COUNT;
+    if (!sitsOut(i)) fit[n++] = i;
+  }
+  if (!n) return (currentStation + 1 + (shuffle ? esp_random() % (STATION_COUNT - 1) : 0)) % STATION_COUNT;
+  return fit[shuffle ? esp_random() % n : 0];
+}
+
 void shuffleStation() {
   if (STATION_COUNT <= 1) { requestStation(currentStation); return; }
-  int next;
-  do { next = (int)(esp_random() % (uint32_t)STATION_COUNT); } while (next == currentStation);
+  int next = pickStation(true);
   retryAttempts = 0;
   requestStation(next);
 }
 
+uint32_t volBackAtMs = 0;   // the sleep timer's fade is over: normal volume again
 uint32_t volSaveAtMs = 0;   // debounced NVS write, 2s after the last detent
 uint32_t alarmSaveAtMs = 0; // debounced NVS write of the alarm time
 
@@ -1907,7 +1968,7 @@ void changeVolume(int delta) {
   // Live radio: volume 0 stops the stream, turning back up restarts it. Skipped
   // while armed — there the "volume" is the wake level, not a playing stream.
   if (!alarmArmed) {
-    if (volumeLevel == 0 && prev != 0)      g_stopRequest = true;
+    if (volumeLevel == 0 && prev != 0)      requestStop();
     else if (volumeLevel > 0 && prev == 0) {
       if (radioOff) requestRadioOff();                     // resume the soundscape
       else          requestStation(currentStation);
@@ -1984,6 +2045,7 @@ long secondsUntilAlarm() {   // raw seconds to the next alarm time, -1 if no clo
 void enterDeepSleep() {
   Serial.println("[sleep] entering deep sleep");
   prefs.putInt("volume", volumeLevel);
+  g_placeOn = false;
   audio.stopSong();
 
   ledcWrite(PIN_BACKLIGHT, 0);
@@ -2087,7 +2149,7 @@ void updateFade() {
     uint32_t el = millis() - fadeOutStartMs;
     if (el >= FADE_OUT_MS) {
       audio.setVolume(0);
-      g_stopRequest = true;      // audio task stops the stream → silence
+      requestStop();             // audio task stops the stream → silence
       alarmFadeOut = false;
       Serial.println("[alarm] stream stopped — waiting for alarm time");
     } else {
@@ -2116,6 +2178,7 @@ void validateStream() {
   if (g_loading && !g_connectRequest && audio.isRunning() && g_lastFrameMs) {
     g_loading = false;
     retryAttempts = 0;
+    stationWorks(currentStation);
     Serial.println("[audio] stream is live");
   }
   // Two failure paths converge on "hop to the next station": an explicit
@@ -2126,30 +2189,25 @@ void validateStream() {
   bool failedSlow = g_loading && millis() - connectStartMs > STREAM_VALIDATE_MS;
   if (failedFast || failedSlow) {
     g_connectFailed = false;
-    if (radioOff) {
-      g_loading = false;   // carrier missing/broken — report, don't hop
-      Serial.println("[radio] silence carrier failed (silence.wav uploaded?)");
-    } else if (WiFi.status() != WL_CONNECTED) {
-      g_loading = false;   // offline: stay quiet instead of hop-looping
+    if (WiFi.status() != WL_CONNECTED) {
+      g_loading = false;   // offline: the place plays on, no hop-looping
       Serial.println("[audio] no WiFi — radio idle");
     } else if (retryAttempts < MAX_RETRY_ATTEMPTS) {
       retryAttempts++;
       Serial.printf("[audio] %s — retry %d/%d\n",
                     failedFast ? "connect failed" : "silent too long",
                     retryAttempts, MAX_RETRY_ATTEMPTS);
-      requestStation((currentStation + 1) % STATION_COUNT);
+      stationFailed(currentStation);
+      requestStation(pickStation(false));
     } else {
       g_loading = false;   // give up until the user picks a station
+      memset(stFailedMs, 0, sizeof(stFailedMs));   // all of them? that's us
       Serial.println("[audio] giving up after max retries");
     }
   }
   if (g_streamEof) {
     g_streamEof = false;
-    if (radioOff) {
-      g_carrierRequest = true;   // loop the silent carrier
-    } else if (g_streamWanted && !g_loading && !g_connectRequest) {
-      recoverStream("ended");
-    }
+    if (!radioOff && g_streamWanted && !g_loading && !g_connectRequest) recoverStream("ended");
   }
 }
 
@@ -2177,7 +2235,8 @@ void recoverStream(const char* why) {
   if (streak > 3) {
     streak = 0;
     Serial.printf("[audio] stream %s, again — next station\n", why);
-    requestStation((currentStation + 1) % STATION_COUNT);
+    stationFailed(currentStation);
+    requestStation(pickStation(false));
   } else {
     Serial.printf("[audio] stream %s — reconnecting\n", why);
     resumeStream();
@@ -2456,6 +2515,9 @@ static inline int16_t imaDecodeNibble(uint8_t nib) {
   return (int16_t)imaPred;
 }
 
+// Is there meant to be sound right now? (Not: is there a radio.)
+bool soundOn() { return audio.isRunning() || (radioOff && g_placeOn); }
+
 // The bed that should actually play right now (0 = none).
 int activeMixIdx() { return mixAutoSel; }
 
@@ -2491,7 +2553,7 @@ void ambService() {
     int n = ambFile.read(chunk, sizeof(chunk));
     if (n <= 0) {
       // Empty/corrupt bed (e.g. a failed upload): bail out instead of
-      // spinning forever inside the audio task.
+      // spinning forever in here.
       if (ambFile.size() == 0 || ++emptyReads > 2) {
         Serial.printf("[mix] bed unreadable (%u bytes) — disabled\n", (unsigned)ambFile.size());
         ambFile.close();
@@ -2550,19 +2612,31 @@ static void volBoostApply(int32_t* buf, int16_t frames) {
 }
 
 // The bed: resampled 16k → stream rate and added on top of whatever is in buf.
+// Only with outMux in hand.
+static float ambPos = 0, ambLevel = 0;
+
 static void mixBed(int32_t* buf, int16_t frames, uint32_t rate) {
-  static float ambPos = 0, ambLevel = 0;
   int am = activeMixIdx();
   float target = (am > 0 && ambRing) ? (radioOff ? BED_SOLO_LEVEL : MIXES[am - 1].level) : 0.0f;
   if (target <= 0.001f && ambLevel <= 0.001f) return;
-  float lk = (float)1.0f / (rate * 1.5f);                     // ~1.5s fade
+  float lk = 1.0f / (rate * (ambLevel < target ? 0.7f : 1.5f));   // ease, s
+  float leave = 1.0f / (rate * 0.1f);                         // old bed: gone in ~40 ms
   float step = 16000.0f / rate;
   uint32_t rd   = ambRd.load(std::memory_order_relaxed);
   uint32_t skip = ambSkip.load(std::memory_order_acquire);    // new bed starts here
   uint32_t wr   = ambWr.load(std::memory_order_acquire);
-  if ((int32_t)(skip - rd) > 0) rd = skip;
+  bool leaving = (int32_t)(skip - rd) > 0;                    // still in the old bed
   for (int i = 0; i < frames; i++) {
-    ambLevel += (target - ambLevel) * lk;                     // per-frame ease
+    if (leaving) {
+      ambLevel -= leave;
+      if (ambLevel <= 0 || (int32_t)(skip - rd) <= 2) {       // silent: jump
+        ambLevel = 0; ambPos = 0; rd = skip; leaving = false;
+      }
+    } else if (wr - rd > 2) {
+      ambLevel += (target - ambLevel) * lk;                   // per-frame ease
+    } else {
+      ambLevel = 0;                                           // not read yet: ease in after
+    }
     float s = 0;
     if (wr - rd > 2) {
       int16_t a = ambRing[rd & (AMB_RING - 1)];
@@ -2590,7 +2664,7 @@ static void radioFadeIn(int32_t* buf, int16_t frames) {
   }
 }
 
-static void radioFadeOut(int32_t* buf, int16_t frames) {      // over this one frame
+static void fadeOut(int32_t* buf, int16_t frames) {           // over this one frame
   for (int i = 0; i < frames; i++) {
     float g = (float)(frames - 1 - i) / frames;
     buf[i * 2]     = (int32_t)(buf[i * 2]     * g);
@@ -2598,55 +2672,57 @@ static void radioFadeOut(int32_t* buf, int16_t frames) {      // over this one f
   }
 }
 
-// Park the decoder on this radio frame until enough of the stream is banked.
-// Time doesn't stop: silent frames with the bed on top go out through the same
-// output stage, while the pump task keeps filling the buffer nobody empties.
-// Runs INSIDE the library's hook, so this is the decoder task, with a 3.5 KB
-// stack: nothing heavy in here, and no Serial.printf.
-static void holdRadio(int32_t* buf, int16_t frames, uint32_t rate, uint32_t bytesPerSec) {
-  const size_t bytes = frames * 2 * sizeof(int32_t);
-  const bool bed = ambReady;
-  uint32_t gate = g_radioGateMs;
-  memcpy(holdStash, buf, bytes);
-  g_holding = true;
-  while (!audioStopping(audio) &&
-         cushion.keepHolding(audioBankedBytes(audio), bytesPerSec, millis(),
-                             bed && g_radioGateMs ? (int32_t)(g_radioGateMs - millis()) : 0)) {
-    memset(buf, 0, bytes);
-    audioPlayNested(audio, frames);      // calls the hook again → bed only
-    vTaskDelay(1);                       // never a busy loop, whatever I2S does
-  }
-  g_lastFrameMs = millis() | 1;          // we waited on purpose: that's no stall
-  g_holding = false;
-  if (audioStopping(audio)) { memset(buf, 0, bytes); return; }   // station is going away
-  memcpy(buf, holdStash, bytes);
-  if (g_radioGateMs == gate) g_radioGateMs = 0;                  // entrance made
-  uint32_t fadeMs = !bed ? 150 : gate ? 2500 : 400;              // theatre only at the start
+static void radioEnter(uint32_t fadeMs, uint32_t rate) {
   radioFade     = 0.0f;
   radioFadeStep = 1000.0f / (fadeMs * (float)rate);
 }
 
+// Park the decoder on this radio frame until enough of the stream is banked.
+// It keeps the frame and lets go of the speaker; the bed task takes over while
+// the pump task fills the buffer nobody empties. Returns false if the station
+// is being closed. Runs INSIDE the library's hook, so this is the decoder task,
+// with a 3.5 KB stack: nothing heavy in here, and no Serial.printf.
+static bool holdRadio(uint32_t rate, uint32_t bytesPerSec) {
+  const bool bed = ambReady;
+  uint32_t gate = g_radioGateMs;
+  g_holding = true;
+  xSemaphoreGive(outMux);
+  while (!audioStopping(audio) &&
+         cushion.keepHolding(audioBankedBytes(audio), bytesPerSec, millis(),
+                             bed && g_radioGateMs ? (int32_t)(g_radioGateMs - millis()) : 0))
+    vTaskDelay(5);
+  xSemaphoreTake(outMux, portMAX_DELAY);
+  g_lastFrameMs = millis() | 1;          // we waited on purpose: that's no stall
+  g_holding  = false;
+  g_bedAlone = false;
+  if (audioStopping(audio)) return false;
+  if (g_radioGateMs == gate) g_radioGateMs = 0;                  // entrance made
+  radioEnter(!bed ? 150 : gate ? 2500 : 400, rate);              // theatre only at the start
+  return true;
+}
+
+// The hook proper: the decoder has a frame of radio.
 void audio_process_raw_samples(int32_t* buf, int16_t frames) {
   if (frames <= 0) return;
   uint32_t rate = audio.getSampleRate();
   if (rate < 8000) rate = 44100;
 
-  if (g_holding) {                       // a filler frame from holdRadio()
-    mixBed(buf, frames, rate);
-    volBoostApply(buf, frames);
-    return;
-  }
+  xSemaphoreTake(outMux, portMAX_DELAY);   // waits for one bed chunk at most
+  const bool comingBack = g_bedAlone;      // the bed had to step in for us
+  g_bedAlone = false;
+  if (!g_lastFrameMs) g_radioExit = EXIT_NONE;   // first of a new station: it's staying
+  const bool hangingUp = g_radioExit == EXIT_FADE;   // the pump waits for this frame
   uint32_t nowMs = millis();
+  g_lastOutMs   = nowMs;
   g_lastFrameMs = nowMs | 1;             // never 0: that means "nothing yet"
 
   // ---- stream cushion: play on, fade out, or wait for more buffer ----
-  RadioCushion::Action act = RadioCushion::PLAY;
-  if (g_srcRadio && !radioOff && holdStash && frames <= HOLD_MAX_FRAMES) {
-    uint32_t bytesPerSec = audio.getBitRate() / 8;
-    if (!bytesPerSec) bytesPerSec = 16000;                    // no header, first frame
-    act = cushion.onFrame(audioBankedBytes(audio), bytesPerSec, nowMs, ambReady);
-    if (act == RadioCushion::HOLD) holdRadio(buf, frames, rate, bytesPerSec);
-  }
+  uint32_t bytesPerSec = audio.getBitRate() / 8;
+  if (!bytesPerSec) bytesPerSec = 16000;                      // no header, first frame
+  RadioCushion::Action act = cushion.onFrame(audioBankedBytes(audio), bytesPerSec, nowMs, ambReady);
+  bool gone = g_radioExit == EXIT_GONE;
+  if (act == RadioCushion::HOLD) gone |= !holdRadio(rate, bytesPerSec);
+  else if (comingBack) radioEnter(150, rate);
 
   // ---- AGC ---- (before the fades: it should learn the station's level, not
   // the fade's, or every entrance ends in an overshoot)
@@ -2670,18 +2746,124 @@ void audio_process_raw_samples(int32_t* buf, int16_t frames) {
   }
 
   radioFadeIn(buf, frames);
-  if (act == RadioCushion::FADE_OUT) radioFadeOut(buf, frames);
-  mixBed(buf, frames, rate);
+  if (gone) {
+    memset(buf, 0, frames * 2 * sizeof(int32_t));
+  } else if (hangingUp) {
+    fadeOut(buf, frames);
+    g_radioExit = EXIT_GONE;
+  } else if (act == RadioCushion::FADE_OUT) {
+    fadeOut(buf, frames);
+  }
+  if (g_placeOn || !(gone || hangingUp)) {
+    mixBed(buf, frames, rate);
+  } else if (ambLevel > 0) {                 // a deliberate stop: the place goes too
+    mixBed(buf, frames, rate);
+    fadeOut(buf, frames);
+    ambLevel = 0;                            // and eases in again next time
+  }
 
   // Last stage: radio + bed together, so the knob lifts the whole mix.
   volBoostApply(buf, frames);
+  g_lastOutMs = millis();
+  xSemaphoreGive(outMux);
 }
 
 // After EQ and volume, right before the DMA: write it all in one go ourselves
 // (audioWriteAll explains why) and tell the library there's nothing left to do.
 void audio_process_i2s(int32_t* buf, int16_t frames, bool* continueI2S) {
   audioWriteAll(audio, buf, frames);
+  g_lastOutMs = millis();
   *continueI2S = false;
+}
+
+// ── Bed task (core 1) ────────────────────────────────────
+// The place never goes silent. The radio's frames carry the bed along (above),
+// but there aren't any while a station connects, buffers, reconnects or is
+// down, or with the radio off. Then this task plays the bed by itself, through
+// the same volume and tone. It also keeps the bed ring filled from flash.
+#define BED_CHUNK     256                    // frames, one DMA buffer
+#define DMA_CHUNKS    32                     // so the DMA holds 8192 frames
+#define BED_STEPS_IN  6400                   // frames since the radio's last write
+
+static int32_t bedChunk[BED_CHUNK * 2];      // for whoever holds outMux
+
+static bool bedsTurn(uint32_t rate) {
+  if (!g_placeOn) return false;
+  if (g_holding) return true;                // the decoder asked us to
+  // The decoder left the DMA full when it last wrote. Step in before that runs
+  // out, but not sooner: a frame that is merely late must not get bed in between.
+  return millis() - g_lastOutMs > BED_STEPS_IN * 1000UL / rate;
+}
+
+static void renderBed(uint32_t rate) {
+  memset(bedChunk, 0, sizeof(bedChunk));
+  mixBed(bedChunk, BED_CHUNK, rate);
+  volBoostApply(bedChunk, BED_CHUNK);
+  audioShapeOwn(audio, bedChunk, BED_CHUNK);
+}
+
+static void slopeBed(bool up) {              // in or out over this one chunk
+  for (int i = 0; i < BED_CHUNK; i++) {
+    float g = (float)(up ? i : BED_CHUNK - 1 - i) / BED_CHUNK;
+    bedChunk[i * 2] = bedChunk[i * 2 + 1] = (int32_t)(bedChunk[i * 2] * g);
+  }
+}
+
+// A station with another sample rate: the I2S has to stop for a moment, while
+// the bed is playing. In the decoder task, before that station's first frame
+// (see i2s_clock.h). End the bed properly and let the DMA play it out...
+static void clockStopping(uint32_t oldRate) {
+  g_reclocking = true;
+  xSemaphoreTake(outMux, portMAX_DELAY);     // given back in clockStarting()
+  if (!g_bedAlone) return;
+  renderBed(oldRate);
+  slopeBed(false);
+  audioWriteOwn(audio, bedChunk, BED_CHUNK);
+  uint32_t t0 = millis(), dryMs = (DMA_CHUNKS + 1) * BED_CHUNK * 1000UL / oldRate + 2;
+  // If the station is being closed already, somebody is waiting for us in
+  // stopSong(), and 3.4.5 and 3.4.6 don't wait longer than 300 ms.
+  while (millis() - t0 < dryMs && !(millis() - t0 > 200 && audioStopping(audio))) vTaskDelay(2);
+}
+
+// ...and start again with the DMA already full, or there'd be 190 ms of nothing
+// before the first new sample comes around.
+static void clockStarting(i2s_chan_handle_t channel, uint32_t newRate) {
+  for (int i = 0; g_bedAlone && i < DMA_CHUNKS; i++) {
+    renderBed(newRate);
+    if (i == 0) slopeBed(true);
+    size_t loaded = 0;
+    if (i2s_channel_preload_data(channel, bedChunk, sizeof(bedChunk), &loaded) != ESP_OK ||
+        loaded < sizeof(bedChunk)) break;
+  }
+  g_lastOutMs = millis();
+  xSemaphoreGive(outMux);
+  g_reclocking = false;
+}
+
+void bedTask(void*) {
+  for (;;) {
+    ambService();
+    uint32_t rate = audio.getSampleRate();   // what the I2S runs at now
+    if (rate < 8000) rate = 44100;
+    bool ending = !g_placeOn && !audio.isRunning() && ambLevel > 0;   // just stopped
+    if (!ending && !bedsTurn(rate)) { vTaskDelay(10); continue; }
+    xSemaphoreTake(outMux, portMAX_DELAY);
+    if (ending) {
+      if (ambLevel > 0) {                    // the hook may have done it by now
+        renderBed(rate);
+        slopeBed(false);
+        audioWriteOwn(audio, bedChunk, BED_CHUNK);
+      }
+      ambLevel = 0;                          // next time it eases in again
+      g_bedAlone = false;
+    } else if (bedsTurn(rate)) {             // or did the decoder just get back?
+      g_bedAlone = true;
+      renderBed(rate);
+      audioWriteOwn(audio, bedChunk, BED_CHUNK);
+    }
+    xSemaphoreGive(outMux);
+    vTaskDelay(1);
+  }
 }
 
 // ── Audio pump task (core 1, away from WiFi) ─────────────
@@ -2691,18 +2873,33 @@ void audio_process_i2s(int32_t* buf, int16_t frames, bool* continueI2S) {
 // they never race audio.loop(). stopSong() waits for the decoder to let go of
 // its frame; a parked one (holdRadio) notices that within a frame.
 volatile uint32_t audioTaskTicks = 0;
+
+// Hang up on the current station, but let the decoder fade it out over one
+// frame first: a cut in the middle of a wave is a click.
+static void radioStop() {
+  while (g_reclocking) vTaskDelay(2);   // a fifth of a second; let the bed's fade finish
+  if (audio.isRunning() && g_lastFrameMs && !g_holding) {
+    g_radioExit = EXIT_FADE;
+    for (int i = 0; i < 60 && g_radioExit == EXIT_FADE; i++) vTaskDelay(2);
+  }
+  audio.stopSong();
+  g_radioExit = EXIT_NONE;
+}
+
 void audioTask(void*) {
   Serial.println("[audioTask] started");
   for (;;) {
     if (g_stopRequest) {
       g_stopRequest = false;
       g_streamWanted = false;     // on purpose: nobody should revive this one
-      audio.stopSong();
+      g_placeOn = false;
+      radioStop();
     }
     if (g_connectRequest) {
       g_connectFailed = false;
-      audio.stopSong();
-      g_srcRadio     = true;
+      g_placeOn = true;           // the bed covers until the new station sounds
+      radioStop();
+      if (!g_connectRequest) continue;   // changed their mind meanwhile
       g_streamWanted = true;
       g_lastFrameMs  = 0;
       cushion.arm();              // the first frame waits for its cushion
@@ -2714,23 +2911,18 @@ void audioTask(void*) {
         g_connectFailed = true;   // loop() hops to the next station quickly
       }
     }
-    if (g_carrierRequest) {
-      g_carrierRequest = false;
+    if (g_placeRequest) {
+      g_placeRequest = false;
       g_connectFailed = false;
       g_streamWanted = false;
-      audio.stopSong();
-      g_srcRadio = false;
-      // WAV, not MP3: an 8kbps MP3 of "silence" decodes to audible artifact
-      // noise (QUIET read vu≈26k). A WAV of literal zeros is truly silent.
-      if (!audio.connecttoFS(FFat, "/silence.wav")) {
-        g_connectFailed = true;   // carrier missing → loop() reports
-      }
+      g_placeOn = true;
+      radioStop();
     }
     // WiFi gone while the bed covers for the radio: leave the library alone.
-    // There's nothing to read, and after 10 s it would try to reconnect, fail,
-    // and take the bed down with it. loop() reconnects once there's a link.
+    // There's nothing to read, and after 10 s it would only try to reconnect
+    // and fail. loop() reconnects once there's a link.
     if (!(g_holding && WiFi.status() != WL_CONNECTED)) audio.loop();
-    ambService();      // keep the ambience bed ring topped up
+    if (g_lastFrameMs) audioLowerFloor(audio);   // it's playing: use all of the buffer
     audioTaskTicks++;
     // vTaskDelay(1) so the priority-1 Arduino loopTask on this core still
     // gets time to poll inputs and render.
@@ -3261,7 +3453,7 @@ void handleApiStatus() {
     sleepRemain = ms > 0 ? (int)((ms + 59999) / 60000) : 0;
   }
   String j; j.reserve(512);
-  j += "{\"ok\":true,\"playing\":"; j += audio.isRunning() ? "true" : "false";
+  j += "{\"ok\":true,\"playing\":"; j += soundOn() ? "true" : "false";
   j += ",\"loading\":"; j += g_loading ? "true" : "false";
   j += ",\"station\":{\"i\":"; j += currentStation;
   j += ",\"name\":\""; j += jsonEscape(st.name);
@@ -3302,9 +3494,12 @@ void handleApiStatus() {
   j += "},\"net\":{\"wnd\":"; j += g_tcpStreamWnd;
   j += ",\"bufMs\":"; j += bps ? RadioCushion::bankedMs(audioBankedBytes(audio), bps) : 0;
   j += ",\"holding\":"; j += g_holding ? "true" : "false";
+  j += ",\"bedAlone\":"; j += g_bedAlone ? "true" : "false";
   j += ",\"rebuf\":"; j += (uint32_t)cushion.rebuffers;
   j += ",\"recover\":"; j += g_recoveries;
+  j += ",\"clock\":["; j += i2sClockChanges; j += ','; j += i2sClockKept; j += "]";
   j += ",\"stack\":"; j += audio.getHighWatermark();
+  j += ",\"bedStack\":"; j += bedTaskHandle ? uxTaskGetStackHighWaterMark(bedTaskHandle) : 0;
   j += "},\"rssi\":"; j += WiFi.RSSI();
   j += "}";
   webSendJson(j);
@@ -3443,14 +3638,13 @@ void webSetup() {
   server.on("/api/volume",   handleApiVolume);
   server.on("/api/station",  handleApiStation);
   // Soundscape layer: set the bed directly (0 = none). radio=0|1 turns the
-  // radio itself off/on — off plays the bed solo over the silent carrier.
+  // radio itself off/on — off plays the bed solo.
   server.on("/api/bed",      []() {
     wakeScreen();
     if (server.hasArg("i")) {
       mixAutoSel = constrain((int)server.arg("i").toInt(), 0, MIX_COUNT);
-      // If the silent carrier died (e.g. during an upload), revive it so a
-      // solo bed always sounds when asked for.
-      if (radioOff && mixAutoSel > 0 && !audio.isRunning()) g_carrierRequest = true;
+      // Stopped before (sleep timer...)? A solo bed always sounds when asked for.
+      if (radioOff && mixAutoSel > 0 && !g_placeOn) g_placeRequest = true;
     }
     if (server.hasArg("radio")) {
       bool on = server.arg("radio").toInt() != 0;
@@ -3494,7 +3688,6 @@ void webSetup() {
       HTTPUpload& up = server.upload();
       if (up.status == UPLOAD_FILE_START) {
         g_uploadActive = true;                    // pause the bed reader
-        if (radioOff) g_stopRequest = true;            // and any FFat playback
         delay(30);                                // let in-flight reads finish
         String fn = up.filename;
         if (!fn.startsWith("/")) fn = "/" + fn;
@@ -3524,7 +3717,6 @@ void webSetup() {
     // device is in QUIET first so nothing is reading a bed).
     if (server.hasArg("format")) {
       g_uploadActive = true;               // pause the bed reader
-      if (radioOff) g_stopRequest = true;  // and any FFat playback
       delay(50);
       FFat.end();
       bool fmtOk = FFat.format();
@@ -3584,7 +3776,7 @@ void webSetup() {
         // stream would stutter itself to death: stop audio outright and
         // park the bed reader for the duration.
         g_uploadActive = true;
-        g_stopRequest = true;
+        requestStop();
         delay(150);                     // let the audio task drain the stop
         Serial.printf("[ota] start: %s\n", up.filename.c_str());
         if (!Update.begin(UPDATE_SIZE_UNKNOWN)) Update.printError(Serial);
@@ -3719,7 +3911,6 @@ void setup() {
 
   // Ambience mixer ring buffer (see audio_process_raw_samples).
   ambRing = (int16_t*)heap_caps_malloc(AMB_RING * sizeof(int16_t), MALLOC_CAP_SPIRAM);
-  holdStash = (int32_t*)heap_caps_malloc(HOLD_MAX_FRAMES * 2 * sizeof(int32_t), MALLOC_CAP_SPIRAM);
 
   // Soundscape storage: the 9MB fat partition. Format on first mount.
   if (FFat.begin(true)) {
@@ -3763,6 +3954,8 @@ void setup() {
   // preset + loudness compensation. The library self-allocates ~655KB of PSRAM
   // stream buffer — plenty of headroom for AAC to ride out WiFi hiccups.
   registerAudioCallbacks();
+  outMux = xSemaphoreCreateMutex();       // before anything can play
+  i2sClockHooks = {clockStopping, clockStarting};
   // Decoding happens in a task of the library's own, by default on core 0:
   // WiFi's core, below WiFi, the TCP stack and our web server. Core 1 instead.
   // Before setPinout(), which starts it.
@@ -3805,6 +3998,7 @@ void setup() {
   // while the library busy-waits for a slow server's reply (up to 5 s) the two
   // share the core, so the knob keeps working. Rendering on core 0 so audio
   // can't starve the UI (see uiTask).
+  xTaskCreatePinnedToCore(bedTask,   "bed",   6144, NULL, 2, &bedTaskHandle, 1);
   xTaskCreatePinnedToCore(audioTask, "audio", 8192, NULL, 1, NULL, 1);
   xTaskCreatePinnedToCore(uiTask,    "ui",    8192, NULL, 1, NULL, 0);
 }
@@ -3845,8 +4039,8 @@ void loop() {
       if (el >= SLEEP_FADE_MS) {
         sleepAtMs = 0;
         sleepFading = false;
-        g_stopRequest = true;
-        audio.setVolume((uint8_t)volumeLevel);
+        requestStop();
+        volBackAtMs = now + 300;   // not before it's silent, or there'd be a blip
         Serial.println("[sleep-timer] done — stream stopped");
       } else {
         audio.setVolume((uint8_t)((uint32_t)volumeLevel * (SLEEP_FADE_MS - el) / SLEEP_FADE_MS));
@@ -3871,6 +4065,10 @@ void loop() {
   // No auto-return timeout: menu/demo/info screens are left only by a button
   // (short press = back/select, 3s hold = exit). The screen may still black out.
 
+  if (volBackAtMs && now >= volBackAtMs) {
+    volBackAtMs = 0;
+    audio.setVolume((uint8_t)volumeLevel);
+  }
   if (volSaveAtMs && now >= volSaveAtMs) {
     volSaveAtMs = 0;
     prefs.putInt("volume", volumeLevel);
@@ -3912,8 +4110,8 @@ void loop() {
       esp_wifi_set_ps(WIFI_PS_NONE);
       Serial.println("[wifi] power-save crept back on — re-disabled");
     }
-    Serial.printf("[hb] ticks=%u run=%d hold=%d rebuf=%u recover=%u wnd=%u kbps=%u heap=%u psram=%u ps=%d web=%u\n",
-                  (unsigned)audioTaskTicks, (int)audio.isRunning(), (int)g_holding,
+    Serial.printf("[hb] ticks=%u run=%d hold=%d alone=%d rebuf=%u recover=%u wnd=%u kbps=%u heap=%u psram=%u ps=%d web=%u\n",
+                  (unsigned)audioTaskTicks, (int)audio.isRunning(), (int)g_holding, (int)g_bedAlone,
                   (unsigned)cushion.rebuffers, (unsigned)g_recoveries, (unsigned)g_tcpStreamWnd,
                   (unsigned)audio.getBitRate(), (unsigned)ESP.getFreeHeap(),
                   (unsigned)ESP.getFreePsram(), (int)ps, (unsigned)g_webHits);

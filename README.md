@@ -123,17 +123,18 @@ the sketch header warns about. `CDCOnBoot=default` (Disabled) must be pinned
 on the FQBN for both compile and upload, or inbound connections — web remote,
 mDNS, `/api/ota` — stop answering:
 
-The three `--wrap` flags switch on `tcp_window.c` (see
-[Streaming](#streaming)). Without them the build works but long-haul stations
-get the stock, four times smaller, TCP window. In the Arduino IDE, put
-`compiler.c.elf.extra_flags=` with the same flags in a `platform.local.txt`
-next to the core's `platform.txt`.
+The flags in `link_flags.txt` switch on `tcp_window.c` and `i2s_clock.cpp` (see
+[Streaming](#streaming)). Without them the build works, but long-haul stations
+get the stock, four times smaller, TCP window, and the soundscape stumbles at
+every new station. The path has to be absolute. In the Arduino IDE, put
+`compiler.c.elf.extra_flags=` with those flags, all on one line, in a
+`platform.local.txt` next to the core's `platform.txt`.
 
 ```bash
 arduino-cli compile \
   --fqbn "esp32:esp32:lilygo_t_display_s3:CDCOnBoot=default" \
   --build-property "build.defines=-DBOARD_HAS_PSRAM" \
-  --build-property "compiler.c.elf.extra_flags=-Wl,--wrap=tcp_connect -Wl,--wrap=tcp_recved -Wl,--wrap=sys_mbox_new" \
+  --build-property "compiler.c.elf.extra_flags=\"@$PWD/globo_lcd/link_flags.txt\"" \
   globo_lcd/
 
 arduino-cli upload \
@@ -170,28 +171,43 @@ PSRAM, so HTTPS and AAC streams are fine here (unlike the e-ink build).
 
 ## Streaming
 
-What keeps a station on the other side of the world playing:
+What keeps the sound going, also with a station on the other side of the world:
 
+- **The place never falls silent.** The soundscape has a task of its own that
+  plays it whenever the radio isn't sounding: between stations, while
+  connecting, during an outage, without internet, with the radio off. Only a
+  deliberate stop (sleep timer, volume 0, armed alarm) silences it.
 - **A bigger TCP window** (`tcp_window.c`). TCP can't go faster than window ÷
   round-trip time, and the core's precompiled lwIP has a 5760-byte window: at
   300 ms (Sydney, Tokyo) that is about 126 kbit/s in practice, less than a 128k
   stream needs. With 22976 bytes it's about 570.
+- **A second try when the first packet gets lost.** The core waits 3 s before it
+  repeats a lost connect request, which is exactly when the connect times out:
+  one lost packet and the station counted as dead. Now it tries again after 1 s.
 - **A cushion before the radio enters** (`radio_cushion.h`). While the
   soundscape has the stage to itself, the stream is held back instead of
   decoded to silence, so the radio starts with about 3 s in reserve.
 - **The place covers for the radio.** When the buffer does run dry, the radio
   fades out, the soundscape plays on, and the radio fades back in once there's
   a new cushion, a bigger one each time it happens within a minute.
+- **Clean station changes** (`i2s_clock.cpp`). The radio fades out before it's
+  cut, and the I2S keeps running unless the sample rate really changes. If it
+  does, the bed fades out and in around it.
 - **Reconnects** for what doesn't recover by itself: same station, same bed,
   same colours. After three in a row it moves on to the next station.
-- **Two tasks on core 1**: a pump (socket → 655 KB buffer) and the library's
-  decoder, which gets priority. WiFi, the web server and the display are on
-  core 0.
+- **A bench for dead stations.** One that failed while another worked is skipped
+  for half an hour by shuffle, the alarm and the automatic hop. Picked by name,
+  it's always tried.
+- **Three tasks on core 1**: a pump (socket → 655 KB buffer), the library's
+  decoder and the soundscape, the last two with priority. WiFi, the web server
+  and the display are on core 0.
 
 `/api/status` shows how it's doing under `net`: `wnd` (TCP window; 5760 means
 the linker flags are missing), `bufMs` (playable audio in the buffer), `holding`
-(the bed is covering right now), `rebuf` and `recover` (dry spells and
-reconnects since boot) and `stack` (least free stack the decoder task has had).
+(the radio is waiting for its buffer), `bedAlone` (only the soundscape is
+sounding), `rebuf` and `recover` (dry spells and reconnects since boot), `clock`
+(how often the sample rate changed, and how often it could stay), and `stack`
+and `bedStack` (least free stack the decoder and soundscape tasks have had).
 
 ## Audio quality
 

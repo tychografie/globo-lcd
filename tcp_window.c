@@ -19,12 +19,13 @@
  *
  *   tcp_connect   opens the big window on OUTGOING connections (the streams).
  *                 The web server's accepted sockets keep the stock window.
+ *                 It also retries a lost packet sooner, see SYN_RTO_TICKS.
  *   tcp_recved    same bookkeeping as the original, with our ceiling.
  *   sys_mbox_new  the socket's receive queue holds 6 packets by default; with
  *                 more than that in flight lwIP would drop the overflow.
  *
- * REQUIRES these linker flags (tools/ota.sh and the README pass them):
- *   -Wl,--wrap=tcp_connect -Wl,--wrap=tcp_recved -Wl,--wrap=sys_mbox_new
+ * REQUIRES the --wrap flags in link_flags.txt (tools/ota.sh and the README
+ * pass them).
  * Without them everything still builds and runs, just with the stock window.
  * /api/status reports which one is live as net.wnd (5760 = flags missing).
  *
@@ -44,6 +45,12 @@
 // Not worth it if RAM is already tight: fall back to the stock window.
 #define STREAM_MIN_HEAP   (64 * 1024)
 
+// lwIP waits 3 s before it repeats a connection request that got lost, and the
+// core's connect() gives up after those same 3 s: one lost packet and a healthy
+// station counts as dead. RFC 6298 says 1 s. In slow-timer ticks of 500 ms, so
+// the first repeat goes out after 0.5..1 s and there's time for two more.
+#define SYN_RTO_TICKS     2
+
 // The window streams really get: read by /api/status.
 volatile uint32_t g_tcpStreamWnd = TCP_WND;
 
@@ -57,10 +64,12 @@ err_t __wrap_tcp_connect(struct tcp_pcb* pcb, const ip_addr_t* ip, u16_t port,
                          tcp_connected_fn connected) {
   err_t err = __real_tcp_connect(pcb, ip, port, connected);
   if (err != ERR_OK) return err;
+  pcb->rto = SYN_RTO_TICKS;
   if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) >= STREAM_MIN_HEAP) {
-    // The SYN already went out advertising TCP_WND. The first data segment
-    // makes lwIP re-advertise from rcv_wnd, and the window opens up.
-    pcb->rcv_wnd = STREAM_WND;
+    // The SYN already went out advertising TCP_WND. The next packet, our half
+    // of the handshake, tells the server the real number, so its opening burst
+    // isn't cut to four segments.
+    pcb->rcv_wnd = pcb->rcv_ann_wnd = STREAM_WND;
     g_tcpStreamWnd = STREAM_WND;
   } else {
     g_tcpStreamWnd = TCP_WND;

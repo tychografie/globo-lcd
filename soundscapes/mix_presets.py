@@ -32,7 +32,7 @@ PRESETS = {
     # street v2: 1976 London market — voices and commerce, zero birds (Tycho)
     "street":   [("07028153",    40, 1.0)],
     # Catalog consolidation: the standalone scapes become beds too — one list,
-    # usable under the radio AND alone (via the silence carrier).
+    # usable under the radio AND alone (radio off).
     # waves v4: sails carry the ship, timber barely whispers (Tycho: "more of
     # the sails and less of the wood squaking. the water is fine")
     "waves":    [("NHU05040122", 10, 1.0),   # deep evening surf

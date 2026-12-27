@@ -1,0 +1,7 @@
+-Wl,--wrap=tcp_connect
+-Wl,--wrap=tcp_recved
+-Wl,--wrap=sys_mbox_new
+-Wl,--wrap=i2s_channel_disable
+-Wl,--wrap=i2s_channel_enable
+-Wl,--wrap=i2s_channel_reconfig_std_slot
+-Wl,--wrap=i2s_channel_reconfig_std_clock
